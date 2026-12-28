@@ -71,6 +71,20 @@ class PageDirectoryTest {
     }
 
     @Test
+    void anEntryPastALostCounterIsStillCounted() {
+        Path file = directory.resolve(PageDirectory.FILE);
+        try (PageDirectory pages = PageDirectory.open(file)) {
+            pages.allocate();
+            pages.put(505, address(505));
+            pages.put(1_500_000, address(7));
+        }
+        try (PageDirectory pages = PageDirectory.open(file)) {
+            assertEquals(1_500_001, pages.next());
+            assertEquals(1_500_001, pages.allocate());
+        }
+    }
+
+    @Test
     void aFileInAnotherFormatIsRefused() throws Exception {
         Path file = directory.resolve(PageDirectory.FILE);
         byte[] header = new byte[64];

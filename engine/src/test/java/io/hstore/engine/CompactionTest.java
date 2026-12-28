@@ -4,6 +4,9 @@
 package io.hstore.engine;
 
 import io.hstore.engine.maintenance.Compactor;
+import io.hstore.engine.page.PageAddress;
+import io.hstore.engine.page.PageHeader;
+import io.hstore.engine.page.PageId;
 import io.hstore.engine.page.SegmentInfo;
 import io.hstore.engine.page.SegmentState;
 import io.hstore.engine.topology.EdgeKind;
@@ -19,14 +22,24 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.LongBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,6 +47,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -294,6 +308,179 @@ class CompactionTest {
                 assertEquals(members, recovered.read(snapshot -> snapshot.requireEdge(target).stream().toList()));
                 recovered.verifyReferences();
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aDamagedSegmentIsKeptAndReportedWhileTheOthersAreCompacted(boolean onlyPageTypes) throws Exception {
+        EngineOptions options = options().withCompactionLiveRatio(0.95);
+        int damaged;
+        Set<Integer> before;
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            thinOut(engine, 4);
+            before = engine.liveness().keySet();
+            damaged = emptiest(engine);
+        }
+        byte[] bytes = Files.readAllBytes(segmentFile(damaged));
+        if (onlyPageTypes) {
+            ByteBuffer pages = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            IntStream.range(0, bytes.length / PageId.UNIT_BYTES).map(unit -> unit * PageId.UNIT_BYTES)
+                    .filter(at -> pages.getInt(at) == PageHeader.MAGIC).forEach(at -> bytes[at + 5] ^= 0x40);
+        } else {
+            Arrays.fill(bytes, (byte) 0);
+        }
+        Files.write(segmentFile(damaged), bytes);
+        try (StorageEngine engine = StorageEngine.open(directory, options.withMaintenanceInterval(Duration.ofMillis(20)))) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (segmentIds(engine).stream().filter(before::contains).count() > 1) {
+                assertTrue(System.nanoTime() < deadline, "background compaction stopped at " + segmentIds(engine) + " of " + before);
+                Thread.sleep(10);
+            }
+            assertThrows(HStoreException.CorruptPage.class, engine::compact);
+            assertTrue(segmentIds(engine).contains(damaged));
+            assertTrue(Files.exists(segmentFile(damaged)));
+        }
+    }
+
+    @Test
+    void aSegmentCutInsideAPageIsCompactedOnceItIsWhole() throws Exception {
+        try (StorageEngine engine = StorageEngine.open(directory, options().withCompactionLiveRatio(0.95).withNodeCacheBytes(1))) {
+            long edge = thinOut(engine, 4);
+            assertEquals(5 * 401, (long) engine.read(snapshot -> snapshot.requireEdge(edge).stream().count()));
+            long inside = Arrays.stream(entries("pages.dir")).filter(address -> address != PageAddress.NONE)
+                    .filter(address -> cut(address) > (long) PageAddress.offsetOf(address) * PageId.UNIT_BYTES + PageHeader.SIZE && PageAddress.segmentOf(address) != newest(engine))
+                    .findFirst().orElseThrow();
+            int victim = PageAddress.segmentOf(inside);
+            byte[] bytes = Files.readAllBytes(segmentFile(victim));
+            try (FileChannel file = FileChannel.open(segmentFile(victim), StandardOpenOption.WRITE)) {
+                file.truncate(cut(inside));
+                assertThrows(HStoreException.CorruptPage.class, engine::compact);
+                file.write(ByteBuffer.wrap(bytes), 0);
+            }
+            assertEquals(List.of(victim), engine.compact().compacted().stream().filter(id -> id == victim).toList());
+            assertEquals(5 * 401, (long) engine.read(snapshot -> snapshot.requireEdge(edge).stream().count()));
+            engine.verifyReferences();
+        }
+    }
+
+    @Test
+    void damageIsReportedAndItsFileKeptAfterAFailedCheckpoint() throws Exception {
+        AtomicBoolean armed = new AtomicBoolean();
+        Thread test = Thread.currentThread();
+        EngineOptions options = options().withHistoryLimit(1).withCompactionLiveRatio(0.95).withMaintenanceInterval(Duration.ofSeconds(1))
+                .withFaults(point -> {
+            if (point == CrashPoint.CHECKPOINT_CATALOG && Thread.currentThread() == test && armed.compareAndSet(true, false)) {
+                throw new IllegalStateException("no space left on device");
+            }
+        });
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            thinOut(engine, 1);
+            for (int i = 0; i < 3; i++) {
+                engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            }
+            armed.set(true);
+            assertThrows(IllegalStateException.class, engine::checkpoint);
+            int victim = emptiest(engine);
+            damageOneCountedPage(victim);
+            Thread.sleep(3_000);
+            assertThrows(HStoreException.CorruptPage.class, engine::compact);
+            assertTrue(Files.exists(segmentFile(victim)));
+            engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            engine.checkpoint();
+            assertEquals(directoryBytes(), engine.liveness());
+        }
+    }
+
+    @Test
+    void anIdleDatabaseCompactsAgainAfterAFailedCheckpoint() throws Exception {
+        AtomicBoolean armed = new AtomicBoolean();
+        Thread test = Thread.currentThread();
+        EngineOptions options = options().withHistoryLimit(1).withCompactionLiveRatio(0.95).withMaintenanceInterval(Duration.ofMillis(100))
+                .withFaults(point -> {
+                    if (point == CrashPoint.CHECKPOINT_CATALOG && Thread.currentThread() == test && armed.compareAndSet(true, false)) {
+                        throw new IllegalStateException("no space left on device");
+                    }
+                });
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            thinOut(engine, 1);
+            for (int i = 0; i < 3; i++) {
+                engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            }
+            armed.set(true);
+            assertThrows(IllegalStateException.class, engine::checkpoint);
+            Set<Integer> before = segmentIds(engine);
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (segmentIds(engine).stream().filter(before::contains).count() > 1) {
+                assertTrue(System.nanoTime() < deadline, "still holds " + segmentIds(engine) + " of " + before);
+                Thread.sleep(10);
+            }
+        }
+    }
+
+    private static long thinOut(StorageEngine engine, int checkpoints) {
+        List<Incidence> members = Stream.iterate(0L, i -> i + 7).limit(20_000).map(Incidence::of).toList();
+        long edge = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+        engine.write(txn -> {
+            txn.load(edge, members);
+            return null;
+        });
+        engine.checkpoint();
+        engine.write(txn -> {
+            IntStream.range(0, members.size()).filter(i -> i % 4_000 > 400).forEach(i -> txn.remove(edge, members.get(i).member()));
+            return null;
+        });
+        for (int i = 0; i < checkpoints; i++) {
+            engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            engine.checkpoint();
+        }
+        return edge;
+    }
+
+    private static long cut(long address) {
+        long end = (long) (PageAddress.offsetOf(address) + PageAddress.unitsOf(address)) * PageId.UNIT_BYTES;
+        long boundary = (end - 1) / 16_384 * 16_384;
+        return boundary > (long) PageAddress.offsetOf(address) * PageId.UNIT_BYTES ? boundary : 0;
+    }
+
+    private static int newest(StorageEngine engine) {
+        return Collections.max(engine.liveness().keySet());
+    }
+
+    private static int emptiest(StorageEngine engine) {
+        Map<Integer, Long> live = engine.liveness();
+        return live.keySet().stream().filter(id -> id != newest(engine)).min(Comparator.comparing(live::get)).orElseThrow();
+    }
+
+    private Path segmentFile(int id) {
+        return directory.resolve("data/segments/%08x.seg".formatted(id));
+    }
+
+    private long[] entries(String name) throws Exception {
+        LongBuffer entries = ByteBuffer.wrap(Files.readAllBytes(directory.resolve("data/segments").resolve(name)))
+                .order(ByteOrder.LITTLE_ENDIAN).position(64).slice().order(ByteOrder.LITTLE_ENDIAN).asLongBuffer();
+        long[] values = new long[entries.remaining()];
+        entries.get(values);
+        return values;
+    }
+
+    private Map<Integer, Long> directoryBytes() throws Exception {
+        return Arrays.stream(entries("pages.dir")).filter(address -> address != PageAddress.NONE).boxed()
+                .collect(Collectors.groupingBy(PageAddress::segmentOf, TreeMap::new,
+                        Collectors.summingLong(address -> (long) PageAddress.unitsOf(address) * PageId.UNIT_BYTES)));
+    }
+
+    private void damageOneCountedPage(int segment) throws Exception {
+        long[] addresses = entries("pages.dir");
+        long[] counts = entries("pages.ref");
+        int index = IntStream.range(1, addresses.length)
+                .filter(i -> addresses[i] != PageAddress.NONE && PageAddress.segmentOf(addresses[i]) == segment && counts[i] > 0).findFirst().orElseThrow();
+        try (FileChannel file = FileChannel.open(segmentFile(segment), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            long at = (long) PageAddress.offsetOf(addresses[index]) * PageId.UNIT_BYTES + PageHeader.SIZE + 10;
+            ByteBuffer one = ByteBuffer.allocate(1);
+            file.read(one, at);
+            one.put(0, (byte) (one.get(0) ^ 1)).flip();
+            file.write(one, at);
         }
     }
 

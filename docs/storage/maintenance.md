@@ -221,9 +221,10 @@ moved if their segment is compacted.
    threshold`, so the ratio is *live bytes / bytes written*. Every page allocated in it must also have been written
    (`PageStore.settled`); a commit or a spill allocates its pages before it logs them and writes them right after,
    so a segment can be sealed while a few of its pages are still on their way. Candidates are ordered from emptiest to
-   fullest. The background pass takes only the first one (`compact(threshold, 1)`); `COMPACT` takes all of them.
+   fullest. The background pass stops once it has emptied one (`compact(threshold, 1)`); `COMPACT` takes all of them.
 3. Mark the victims `COMPACTING`.
-4. **Move.** `PageStore.evacuate` reads through the victim one 64-byte unit at a time. Where a page header starts and
+4. **Move.** `PageStore.evacuate` reads the victim in 1 MiB pieces through the file channel, because a read error in a
+   mapped file can stop the whole process, and looks at one 64-byte unit at a time. Where a page header starts and
    the directory entry for that header's page number points at exactly this spot, the page is live: it is checked
    with `PageHeader.verify` and its bytes are written to the active segment. Anything else, such as a released page
    or the old copy of a page that has already moved, is skipped. The header holds the page number, not
@@ -231,7 +232,12 @@ moved if their segment is compacted.
    only then are the directory entries pointed at the copies, so an entry never reaches the disk pointing at bytes
    that aren't there yet. Afterwards the victim's live total has to be zero. If it isn't, some page the directory
    points at couldn't be read where it should be, and the victim goes back to `SEALED` instead of being retired, so
-   its file is kept.
+   its file is kept. The pass carries on with the next victim. If the stored reference counts say an unreadable page
+   is in use, or the counts can't be trusted, the pass reports `CORRUPT_PAGE` once it has finished with the others.
+   Otherwise it logs a warning: the page may belong to a load that never committed, whose pages a power cut can lose,
+   to retained history, or to a commit that no checkpoint has counted yet. After a disk read error, the pages before
+   it are still moved. A later pass empties the segment once a checkpoint has released the page. The background pass
+   tries a kept segment again only after another checkpoint; `COMPACT` always tries it.
 5. Mark the victims `RETIRED` with `retiredAt` set to the current generation.
 
 The work is proportional to the size of the victims, not of the database, and the only memory it needs is a short
@@ -242,6 +248,9 @@ directory and persists the segment states. Then it calls `reclaim()`.
 Compaction only ever moves whole pages, and an inline member tree is part of its catalog page's bytes, so it moves
 with that page and needs no handling of its own. Since most edges are inline, a compaction of a typical database
 has far fewer member pages to move than it used to.
+
+After a checkpoint that failed partway, pages can be released but still have their directory entries. The
+background pass then tries another checkpoint even if nothing else calls for one, waiting twice as long after each failure, up to a minute, and compaction waits until one succeeds, because moving those pages would count their bytes twice.
 
 Nothing here takes the commit lock and nothing commits. Commits carry on while pages move, readers keep using the
 node cache, whose entries are keyed by page number and stay valid, and retained history keeps working because old

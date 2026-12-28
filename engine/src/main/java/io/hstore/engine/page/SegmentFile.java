@@ -104,13 +104,10 @@ final class SegmentFile implements AutoCloseable {
         return onHeap(view, position, length);
     }
 
-    MemorySegment view() {
-        try {
-            MemorySegment whole = covering(Files.size(path));
-            return whole == null ? MemorySegment.NULL : whole;
-        } catch (IOException e) {
-            throw HStoreException.io("cannot size segment " + path, e);
-        }
+    MemorySegment bytes(long position, int length) {
+        ByteBuffer buffer = ByteBuffer.allocate(length);
+        fill(buffer, position);
+        return MemorySegment.ofBuffer(buffer.flip()).asReadOnly();
     }
 
     long mappedBytes() {

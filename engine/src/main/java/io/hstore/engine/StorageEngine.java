@@ -52,6 +52,7 @@ import java.util.function.LongConsumer;
 
 public final class StorageEngine implements AutoCloseable {
 
+    private static final long LONGEST_RETRY_NANOS = Duration.ofMinutes(1).toNanos();
     private static final System.Logger LOG = System.getLogger("hstore.engine");
     private static final String FORMAT_VERSION = "10";
     private static final int CHANGED_COUNTS_LIMIT = 1 << 20;
@@ -79,6 +80,8 @@ public final class StorageEngine implements AutoCloseable {
     private final List<Runnable> checkpointListeners = new CopyOnWriteArrayList<>();
     private final List<LongConsumer> generationListeners = new CopyOnWriteArrayList<>();
     private long writtenAtCheckpoint;
+    private long retryAt = System.nanoTime();
+    private long retryDelay;
     private volatile OptionalLong checkpointAt;
     private final AtomicBoolean wakePending = new AtomicBoolean();
     private volatile long wakeAtWal = Long.MAX_VALUE;
@@ -344,6 +347,7 @@ public final class StorageEngine implements AutoCloseable {
             timedCheckpoint();
             List<Integer> reclaimed = compactor.reclaim();
             LOG.log(System.Logger.Level.INFO, "compaction moved the live pages out of segments {0} and reclaimed {1}", report.compacted(), reclaimed);
+            report.rethrow();
             return report;
         } finally {
             maintenance.unlock();
@@ -427,30 +431,48 @@ public final class StorageEngine implements AutoCloseable {
                     if (transactions.recountUnwritten() > options.writeBufferBytes() / 2
                             || checkpointer.walSinceCheckpoint() > threshold
                             || pages.bytesWritten() - writtenAtCheckpoint > threshold
-                            || references.pending() > CHANGED_COUNTS_LIMIT) {
+                            || references.pending() > CHANGED_COUNTS_LIMIT
+                            || retryDue()) {
                         timedCheckpoint();
                     }
-                    if (compactor.worthwhile(options.compactionLiveRatio())) {
-                        Compactor.Report report = compactor.compact(options.compactionLiveRatio(), 1);
+                    Optional<Compactor.Report> compaction = compactor.worthwhile(options.compactionLiveRatio())
+                            ? Optional.of(compactor.compact(options.compactionLiveRatio(), 1)) : Optional.empty();
+                    compaction.ifPresent(report -> {
                         if (!report.compacted().isEmpty()) {
                             timedCheckpoint();
                             LOG.log(System.Logger.Level.INFO, "background compaction moved the live pages out of segments {0}", report.compacted());
                         }
-                    }
+                    });
                     List<Integer> reclaimed = compactor.reclaim();
                     if (!reclaimed.isEmpty()) {
                         LOG.log(System.Logger.Level.INFO, "reclaimed retired segments {0}", reclaimed);
                     }
                     armWake();
+                    compaction.ifPresent(Compactor.Report::rethrow);
                 } finally {
                     maintenance.unlock();
                 }
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | InternalError e) {
                 if (!closed) {
                     System.getLogger("hstore").log(System.Logger.Level.WARNING, "background maintenance failed", e);
                 }
             }
         }
+    }
+
+    private boolean retryDue() {
+        long now = System.nanoTime();
+        if (!pages.releasesPending()) {
+            retryDelay = options.maintenanceInterval().toNanos();
+            retryAt = now;
+            return false;
+        }
+        if (now - retryAt < 0) {
+            return false;
+        }
+        retryDelay = Math.min(Math.max(1, retryDelay) * 2, LONGEST_RETRY_NANOS);
+        retryAt = now + retryDelay;
+        return true;
     }
 
     private void armWake() {

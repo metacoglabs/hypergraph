@@ -29,7 +29,7 @@ final class FilePool {
     private final Set<Entry> unsynced = ConcurrentHashMap.newKeySet();
     private final AtomicLong forces = new AtomicLong();
     private int open;
-    private boolean closed;
+    private volatile boolean closed;
     private volatile IOException failure;
     private volatile Consumer<Throwable> onSyncFailure = _ -> {
     };
@@ -85,6 +85,9 @@ final class FilePool {
             }
         }
         requireHealthy();
+        if (closed) {
+            throw HStoreException.io("the data files were closed before they were synced", new ClosedChannelException());
+        }
     }
 
     void onSyncFailure(Consumer<Throwable> listener) {

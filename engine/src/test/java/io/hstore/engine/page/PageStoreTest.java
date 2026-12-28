@@ -199,7 +199,7 @@ class PageStoreTest {
             store.journal(1);
             store.applyJournal();
             long before = store.liveBytes().get(segment);
-            long moved = store.evacuate(segment);
+            long moved = store.evacuate(segment).bytes();
             assertTrue(moved > 0 && moved <= before, "moved " + moved + " of " + before);
             assertEquals(null, store.liveBytes().get(segment));
             kept.forEach((pageId, image) -> {
@@ -208,6 +208,31 @@ class PageStoreTest {
             });
             released.forEach(pageId -> assertEquals(PageAddress.NONE, store.addressOrNone(pageId)));
             assertFalse(released.isEmpty());
+        }
+    }
+
+    @Test
+    void anUnreadablePageStopsEvacuationOnlyIfItIsCounted() throws Exception {
+        try (PageStore store = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, List.of())) {
+            Random random = new Random(3);
+            long torn = store.allocate(PAGE_SIZE);
+            long readable = store.allocate(PAGE_SIZE);
+            byte[] image = page(random, readable, PAGE_SIZE);
+            byte[] damaged = page(random, torn, PAGE_SIZE);
+            damaged[PAGE_SIZE / 2] ^= 1;
+            store.write(torn, MemorySegment.ofArray(damaged));
+            store.write(readable, MemorySegment.ofArray(image));
+            int segment = store.activeSegment();
+            store.sealActive(segment);
+
+            assertFalse(store.evacuate(segment).emptied());
+            assertNotEquals(segment, store.segmentOf(readable));
+            assertArrayEquals(image, bytes(store.read(readable)));
+            assertEquals((long) PAGE_SIZE, store.liveBytes().get(segment));
+
+            store.references().store(PageId.indexOf(torn), 1);
+            String message = assertThrows(HStoreException.CorruptPage.class, () -> store.evacuate(segment)).getMessage();
+            assertTrue(message.contains("still holds " + PAGE_SIZE), message);
         }
     }
 
