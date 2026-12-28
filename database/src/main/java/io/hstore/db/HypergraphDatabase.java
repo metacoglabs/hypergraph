@@ -40,6 +40,7 @@ import io.hstore.engine.HStoreException;
 import io.hstore.engine.StorageEngine;
 import io.hstore.engine.catalog.Branch;
 import io.hstore.engine.catalog.Slot;
+import io.hstore.engine.page.FileHandle;
 import io.hstore.engine.tree.Entry;
 import io.hstore.engine.txn.Derivation;
 import io.hstore.engine.txn.Durability;
@@ -153,7 +154,8 @@ public final class HypergraphDatabase implements AutoCloseable {
                     }
                 }
             }
-            return Files.createDirectories(directory);
+            FileHandle.createDirectories(directory);
+            return directory;
         } catch (IOException failure) {
             throw HStoreException.io("cannot prepare the scratch directory " + directory, failure);
         }
@@ -531,12 +533,17 @@ public final class HypergraphDatabase implements AutoCloseable {
     }
 
     public void commit(Transaction txn) {
-        payloads.sync();
         try {
+            payloads.sync();
             txn.commit();
         } catch (RuntimeException failed) {
+            txn.abort();
             purging.remove(txn);
-            abandon(txn);
+            if (failed instanceof HStoreException && !(failed instanceof HStoreException.TransientIo)) {
+                abandon(txn);
+            } else {
+                unsettled.remove(txn);
+            }
             throw failed;
         }
         unsettled.remove(txn);
@@ -564,7 +571,8 @@ public final class HypergraphDatabase implements AutoCloseable {
         views.close();
         statistics.close();
         semantic.close();
-        engine.close();
-        payloads.close();
+        try (payloads) {
+            engine.close();
+        }
     }
 }

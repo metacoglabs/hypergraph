@@ -76,7 +76,7 @@ The checksum covers the LSN, type, transaction id and payload. Embedding the LSN
 
 **Append.** `append(List<WalRecord>)` encodes the whole list into one buffer and issues it as one positional write under the WAL lock, so the records of one call are contiguous. Before writing, the log rolls to a new segment if the active segment is non-empty and the batch would push it past `walSegmentBytes`. A batch is never split across segments; a batch larger than a segment gets an oversized segment of its own. Rolling `force(true)`s and closes the previous segment, creates the new file, and forces the `wal/segments` directory (`syncDirectory`; filesystems that cannot open a directory for sync are logged at `DEBUG` and skipped) so that the new segment's directory entry survives a power loss.
 
-**Sync.** `sync()` calls `FileChannel.force(false)` on the active segment if anything was written since the last sync (`dirty`). Rolled segments were forced when they were closed, so one call makes the entire log durable. The force runs outside the WAL lock: `sync()` takes a separate sync lock, reads and clears `dirty` and picks the active segment under the WAL lock, releases it, reaches `WAL_FORCE` and forces. Appends carry on during the force, and a record appended after `dirty` was cleared sets it again, so the next `sync()` forces once more. Because syncs queue on the sync lock, a `sync()` that finds `dirty` clear can only return after the force that covered its records has finished. If the log rolls while a force is running, the roll forces and closes that segment itself, so a force that then fails on the closed file is not an error. Any other failure sets `dirty` again and is thrown.
+**Sync.** `sync()` calls `FileChannel.force(false)` on the active segment if anything was written since the last sync (`dirty`). Rolled segments were forced when they were closed, so one call makes the entire log durable. The force runs outside the WAL lock: `sync()` takes a separate sync lock, reads and clears `dirty` and picks the active segment under the WAL lock, releases it, reaches `WAL_FORCE` and forces. Appends carry on during the force, and a record appended after `dirty` was cleared sets it again, so the next `sync()` forces once more. Because syncs queue on the sync lock, a `sync()` that finds `dirty` clear can only return after the force that covered its records has finished. Rolling to a new segment takes the sync lock first, so the log can't move on while a force is still running or has just failed. A failed force closes the log ([when the disk fails](#when-the-disk-fails)) and is thrown.
 
 **Open.** `restore()` lists `*.wal`, scans only the **last** segment frame by frame, truncates it to the end of the last valid frame and forces it. Recovery therefore always appends after a clean frame boundary. The scan checks each frame's header and CRC-32C but doesn't decode the records, and a reader reuses one header and one body buffer, growing the body only for a larger frame, so opening doesn't allocate per frame.
 
@@ -250,6 +250,40 @@ For those pages `PAGE_REFERENCES` halves device write volume and shrinks the log
 
 Under `ASYNC` the group committer still publishes commits strictly in order and readers still see only appended and published generations; only the `fsync` calls are skipped. Process crashes (as opposed to power or kernel failures) lose nothing in either mode, because the OS page cache survives the process.
 
+### When the disk fails
+
+A sync that fails is never tried again. Linux can drop the unwritten data, mark it clean and report success the next
+time, so a second attempt proves nothing. After a failed sync of the log, the data files, the page directory, the
+reference counts, the change feed or one of their directories, `WriteAheadLog.fail` closes the log. From then on:
+
+* commits, checkpoints and spills fail with `the database stopped accepting writes after a storage failure; restart it`;
+* reads keep working from what was already published;
+* closing the database releases its files and reports the failure.
+
+Restarting replays the log from the last checkpoint that was written completely. The files may still look whole then,
+because the operating system can hold data in memory that never reached the disk. So opening a database writes again,
+and syncs, everything recovery relies on: the last log segment, the last feed segment, the pages that replayed commits
+refer to, `pages.dir` and `pages.ref`. It publishes the last catalog image and the manifest again before it releases any
+pages, and syncs the directories that hold all of these files. This happens at every open, since an earlier process may
+have failed without saying so. A commit that was refused with an I/O error may still be found in the log and applied
+then, so check before repeating it, or give it a request id.
+
+A write that fails, for example on a full disk, stops only the commit or checkpoint that made it. The log cuts off the
+partial record, and the next commit succeeds once there is room. If the partial record can't be cut off, the log closes
+as above. A full disk while appending to the change feed also closes the log, because the commit is already in the log
+by then. The payload files follow the same rule for their own syncs (`PayloadStore`), and a commit that failed with an
+I/O error keeps its payloads, since it may still be applied after a restart.
+
+A directory sync that the file system doesn't support is logged at DEBUG and ignored, and Windows has none. Any other
+failure counts, including a directory that can't be opened. When the process is out of file descriptors, a sync waits up to five
+seconds for one before it gives up.
+
+If the newest catalog image is damaged, HStore tries an older one. It refuses to open when the log no longer reaches
+back to that image, because the commits in between would be missing.
+
+Each sync runs on a thread of its own with its own file handle. An interrupt would otherwise close the file during the
+sync and hide the error.
+
 ## 8. Recovery
 
 `StorageEngine` constructor:
@@ -264,7 +298,7 @@ sequenceDiagram
     participant CF as ChangeFeed
     participant R as Recovery
     participant CK as Checkpointer
-    SE->>CS: Recovery.discover = loadLatest() or CatalogImage.initial()
+    SE->>CS: Recovery.discover = restore() or CatalogImage.initial()
     SE->>PS: open(segments and checkpoint lsn from the image): apply pages.ref.journal if it matches
     SE->>WAL: open: truncate the last segment's torn tail
     SE->>CF: open: truncate the feed's torn tail
@@ -302,7 +336,7 @@ LOG:  [recovery] recovered generation 158: replayed 0 commits from lsn 156,490, 
 
 A checkpoint writes the trees of one published generation to pages and makes that generation the starting point of the next recovery. `Checkpointer.checkpoint()` takes the commit lock for one short step only (the end of step 9), and none of its file syncs hold the commit lock or the WAL lock, so commits keep running while it writes and syncs.
 
-1. **Target.** `g = transactions.current()`, the newest published generation, and a new `Epoch` for this attempt.
+1. **Target.** `g = transactions.complete()`, the newest published generation whose feed event has been appended, and a new `Epoch` for this attempt.
 2. **Write the pages.** A `Materializer` walks every branch's roots in `g` and writes each pending node it reaches, children first: `pages.allocate`, `pages.write`, then the frozen node is admitted to the node cache and the in-memory node is stamped with its stored reference and the epoch. A node stamped by the last published epoch was written by the previous checkpoint, or by a commit that logged its tree by reference, so its stored reference is reused and the subtree below it is not visited. The images carry `g` as their creation epoch. The result is `g` with every root stored.
 3. `CHECKPOINT_PAGES`, then `pages.checkpoint()` fsyncs every dirty segment file and forces the page directory. If anything up to here fails, the pages written so far are handed to the reference counter as discarded, so a later checkpoint releases them.
 4. The reference counter is paused (`ReferenceCounter.pause`) until step 11 is done. If the previous checkpoint's journal was never applied, it is applied now (`settleJournal`).
@@ -390,4 +424,4 @@ The other tests in the class each pin one case: unsynced `ASYNC` commits after a
 | `aZeroedFeedFrameBeforeASurvivingOneDoesNotRepeatEvents` | zeros where an unsynced feed frame never reached the disk read as frames of generation 0; recovery then appended the events of replayed commits a second time |
 | `aFeedFrameWhoseUnsyncedGenerationWasDamagedDoesNotHideCommittedEvents` | the feed CRC does not cover the header's generation; a damaged generation made recovery skip the events of acknowledged commits, which were then lost from the feed |
 
-The model does not cover directories created with `Files.createDirectories` (their own entries are assumed durable), deletions (a deleted file stays deleted), or the files of the database module (`PayloadStore`, `SemanticPlane`).
+The model does not cover directories created with `Files.createDirectories` (their own entries are assumed durable), deletions (a deleted file stays deleted), or the files of `SemanticPlane`. A failed sync of a memory-mapped file is reported but the model keeps its data, so losing part of `pages.dir` or `pages.ref` that way is not covered.

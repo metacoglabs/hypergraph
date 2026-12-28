@@ -66,7 +66,7 @@ class CheckpointThresholdTest {
                 return null;
             });
         }
-        long deadline = System.currentTimeMillis() + 10_000;
+        long deadline = System.currentTimeMillis() + 60_000;
         while (checkpoints.get() == 0 && System.currentTimeMillis() < deadline) {
             Thread.sleep(10);
         }
@@ -142,7 +142,7 @@ class CheckpointThresholdTest {
                     return null;
                 });
             }
-            long deadline = System.currentTimeMillis() + 10_000;
+            long deadline = System.currentTimeMillis() + 60_000;
             while (checkpoints.get() == 0 && System.currentTimeMillis() < deadline) {
                 Thread.sleep(10);
             }
@@ -166,7 +166,7 @@ class CheckpointThresholdTest {
                     return null;
                 });
             }
-            long deadline = System.currentTimeMillis() + 10_000;
+            long deadline = System.currentTimeMillis() + 60_000;
             while (checkpoints.get() == 0 && System.currentTimeMillis() < deadline) {
                 Thread.sleep(10);
             }

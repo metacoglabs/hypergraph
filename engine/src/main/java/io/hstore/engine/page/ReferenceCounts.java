@@ -106,6 +106,10 @@ public final class ReferenceCounts implements AutoCloseable {
         changed.clear();
     }
 
+    void rewrite(long end) {
+        file.rewrite(end);
+    }
+
     void force() {
         file.force();
     }

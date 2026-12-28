@@ -12,6 +12,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 final class GroupCommitter implements AutoCloseable {
 
@@ -43,6 +44,7 @@ final class GroupCommitter implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger("hstore.commit");
 
     private final Barrier barrier;
+    private final Consumer<Throwable> onFailure;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition progressed = lock.newCondition();
     private final Deque<Pending> queue = new ArrayDeque<>();
@@ -52,8 +54,9 @@ final class GroupCommitter implements AutoCloseable {
     private long batches;
     private long flushedCommits;
 
-    GroupCommitter(Barrier barrier) {
+    GroupCommitter(Barrier barrier, Consumer<Throwable> onFailure) {
         this.barrier = barrier;
+        this.onFailure = onFailure;
     }
 
     void submit(Pending pending) {
@@ -149,6 +152,7 @@ final class GroupCommitter implements AutoCloseable {
         if (broken != null) {
             LOG.log(System.Logger.Level.ERROR, "commit pipeline failed; the engine must be restarted", broken);
             failure = broken;
+            onFailure.accept(broken);
         } else {
             batch.forEach(pending -> {
                 pending.published = true;

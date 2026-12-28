@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 public final class PageStore implements AutoCloseable {
@@ -80,11 +81,13 @@ public final class PageStore implements AutoCloseable {
 
     private void restore(Collection<SegmentInfo> known, long checkpointLsn) {
         try {
-            Files.createDirectories(directory);
+            FileHandle.createDirectories(directory);
             addresses = PageDirectory.open(directory.resolve(PageDirectory.FILE));
             references = ReferenceCounts.open(directory.resolve(ReferenceCounts.FILE));
             Path journal = directory.resolve(ReferenceJournal.FILE);
             ReferenceJournal.read(journal, checkpointLsn).ifPresent(this::replay);
+            addresses.rewrite();
+            references.rewrite(addresses.next());
             ReferenceJournal.clear(journal);
             if (references.fresh() && addresses.next() > 1) {
                 references.distrust();
@@ -321,6 +324,14 @@ public final class PageStore implements AutoCloseable {
         segments.computeIfPresent(segment, (_, info) -> info.units() >= end ? info : info.withAllocation(info.pages() + 1, end));
         pagesWritten.incrementAndGet();
         bytesWritten.addAndGet(image.byteSize());
+    }
+
+    public void rewrite(long pageId, int length) {
+        writeUnsettled(pageId, read(pageId).asSlice(0, length));
+    }
+
+    public void onSyncFailure(Consumer<Throwable> listener) {
+        pool.onSyncFailure(listener);
     }
 
     long mappedBytes(int segment) {
@@ -578,9 +589,10 @@ public final class PageStore implements AutoCloseable {
 
     @Override
     public void close() {
-        files.values().forEach(SegmentFile::close);
-        files.clear();
-        addresses.close();
-        references.close();
+        try (ReferenceCounts _ = references; PageDirectory _ = addresses) {
+            pool.close();
+            files.values().forEach(SegmentFile::close);
+            files.clear();
+        }
     }
 }

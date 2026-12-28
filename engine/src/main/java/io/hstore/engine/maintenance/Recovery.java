@@ -42,7 +42,7 @@ public final class Recovery {
     }
 
     public static CatalogImage discover(CatalogStore catalog) {
-        return catalog.loadLatest().orElseGet(CatalogImage::initial);
+        return catalog.restore().orElseGet(CatalogImage::initial);
     }
 
     public static Outcome recover(CatalogImage checkpoint, WriteAheadLog wal, PageStore pages, ChangeFeed feed, SlotRegistry slots,
@@ -50,6 +50,7 @@ public final class Recovery {
         Map<Long, List<WalRecord>> pending = new HashMap<>();
         List<WalRecord.Commit> commits = new ArrayList<>();
         long[] highestTxn = {0};
+        wal.requireFrom(checkpoint.checkpointLsn());
         wal.read(checkpoint.checkpointLsn()).forEach(positioned -> {
             highestTxn[0] = Math.max(highestTxn[0], positioned.record().txnId());
             switch (positioned.record()) {
@@ -119,6 +120,7 @@ public final class Recovery {
                 } catch (RuntimeException _) {
                     return false;
                 }
+                pages.rewrite(pageId, length);
             }
         }
         return true;

@@ -9,6 +9,7 @@ import io.hstore.db.security.Role;
 import io.hstore.db.security.Security;
 import io.hstore.engine.HStoreException;
 import io.hstore.engine.StorageEngine;
+import io.hstore.engine.page.FileHandle;
 import io.hstore.server.studio.Studio;
 
 import java.io.IOException;
@@ -282,7 +283,7 @@ public final class Main {
             }
         });
         try {
-            Files.createDirectories(directory);
+            FileHandle.createDirectories(directory);
             Files.writeString(directory.resolve(ServerConfig.FILE), ServerConfig.template(overrides));
         } catch (IOException e) {
             throw new UncheckedIOException("cannot initialise " + directory, e);

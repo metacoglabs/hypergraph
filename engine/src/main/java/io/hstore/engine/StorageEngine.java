@@ -95,9 +95,11 @@ public final class StorageEngine implements AutoCloseable {
         this.pages = PageStore.open(directory.resolve("data").resolve("segments"), options.pageSize(), options.pagesPerSegment(),
                 options.maxOpenSegmentFiles(), checkpoint.segments(), checkpoint.checkpointLsn());
         this.wal = WriteAheadLog.open(directory.resolve("wal").resolve("segments"), options.walSegmentBytes(), options.faults());
+        pages.onSyncFailure(wal::fail);
         this.slots = new SlotRegistry(options.slots());
         FeedCodec codec = new FeedCodec(slots);
         this.feed = ChangeFeed.open(directory.resolve("feed"), codec, options.walSegmentBytes());
+        syncRoot();
         this.cache = new NodeCache(options.nodeCacheBytes(), options.pageSize());
         PagedNodeSource source = new PagedNodeSource(pages, cache);
         this.recovery = Recovery.recover(checkpoint, wal, pages, feed, slots, source);
@@ -125,7 +127,9 @@ public final class StorageEngine implements AutoCloseable {
 
     public static StorageEngine open(Path directory, EngineOptions options) {
         try {
-            Files.createDirectories(directory);
+            if (!Files.exists(directory)) {
+                FileHandle.createDirectories(directory);
+            }
             verifyFormat(directory, options);
             FileChannel channel = FileChannel.open(directory.resolve("LOCK"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             FileLock lock = channel.tryLock();
@@ -168,11 +172,19 @@ public final class StorageEngine implements AutoCloseable {
         Path temporary = directory.resolve("FORMAT.tmp");
         try (FileChannel channel = FileHandle.channel(temporary, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING)) {
-            channel.write(ByteBuffer.wrap(bytes.toByteArray()));
-            channel.force(true);
+            FileHandle.write(channel, ByteBuffer.wrap(bytes.toByteArray()));
         }
+        FileHandle.sync(temporary, true);
         Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
         FileHandle.syncDirectory(directory);
+    }
+
+    private void syncRoot() {
+        try {
+            FileHandle.syncDirectory(directory);
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot sync " + directory, e);
+        }
     }
 
     public Path directory() {
@@ -401,7 +413,7 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private void maintain() {
-        while (!closed) {
+        while (!closed && !wal.failed()) {
             try {
                 LockSupport.parkNanos(options.maintenanceInterval().toNanos());
                 if (Thread.interrupted()) {
@@ -469,11 +481,20 @@ public final class StorageEngine implements AutoCloseable {
         if (closed) {
             return;
         }
-        maintenance.lock();
         try {
-            timedCheckpoint();
-        } finally {
-            maintenance.unlock();
+            maintenance.lock();
+            try {
+                timedCheckpoint();
+            } finally {
+                maintenance.unlock();
+            }
+        } catch (RuntimeException | Error failure) {
+            try {
+                shutdown();
+            } catch (RuntimeException | Error secondary) {
+                failure.addSuppressed(secondary);
+            }
+            throw failure;
         }
         shutdown();
         LOG.log(System.Logger.Level.INFO, "database at {0} shut down cleanly", directory);
@@ -482,6 +503,35 @@ public final class StorageEngine implements AutoCloseable {
     public void halt() {
         if (!closed) {
             shutdown();
+        }
+    }
+
+    private void unlock() {
+        try (lockChannel) {
+            lock.release();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void closeAll(Runnable... steps) {
+        Throwable failure = null;
+        for (Runnable step : steps) {
+            try {
+                step.run();
+            } catch (RuntimeException | Error e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException exception) {
+            throw exception;
         }
     }
 
@@ -497,16 +547,7 @@ public final class StorageEngine implements AutoCloseable {
             } catch (InterruptedException e) {
                 interrupted = true;
             }
-            feed.close();
-            wal.close();
-            pages.close();
-            cache.clear();
-            try {
-                lock.release();
-                lockChannel.close();
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closeAll(feed::close, wal::close, pages::close, cache::clear, this::unlock);
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();

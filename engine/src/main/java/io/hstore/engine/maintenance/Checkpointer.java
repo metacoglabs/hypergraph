@@ -79,11 +79,19 @@ public final class Checkpointer {
     }
 
     public Result checkpoint() {
-        return FileHandle.uninterrupted(this::take);
+        wal.requireHealthy();
+        try {
+            return FileHandle.uninterrupted(this::take);
+        } catch (RuntimeException | Error failure) {
+            if (FileHandle.isSyncFailure(failure)) {
+                wal.fail(failure);
+            }
+            throw failure;
+        }
     }
 
     private Result take() {
-        Generation target = transactions.current();
+        Generation target = transactions.complete();
         Epoch epoch = new Epoch();
         LongStream.Builder written = LongStream.builder();
         Generation stored;

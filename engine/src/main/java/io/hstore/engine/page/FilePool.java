@@ -6,8 +6,8 @@ package io.hstore.engine.page;
 import io.hstore.engine.HStoreException;
 
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.nio.channels.ClosedChannelException;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 final class FilePool {
 
@@ -28,6 +29,10 @@ final class FilePool {
     private final Set<Entry> unsynced = ConcurrentHashMap.newKeySet();
     private final AtomicLong forces = new AtomicLong();
     private int open;
+    private boolean closed;
+    private volatile IOException failure;
+    private volatile Consumer<Throwable> onSyncFailure = _ -> {
+    };
 
     FilePool(int capacity) {
         if (capacity < 1) {
@@ -38,6 +43,15 @@ final class FilePool {
 
     Entry entry(Path path) {
         return new Entry(path);
+    }
+
+    void close() {
+        lock.lock();
+        try {
+            closed = true;
+        } finally {
+            lock.unlock();
+        }
     }
 
     int open() {
@@ -62,6 +76,7 @@ final class FilePool {
     }
 
     void sync() {
+        requireHealthy();
         for (Entry entry : List.copyOf(unsynced)) {
             try {
                 entry.force();
@@ -69,13 +84,30 @@ final class FilePool {
                 throw HStoreException.io("sync failed for " + entry.path(), e);
             }
         }
+        requireHealthy();
+    }
+
+    void onSyncFailure(Consumer<Throwable> listener) {
+        onSyncFailure = listener;
+    }
+
+    private void requireHealthy() {
+        if (failure != null) {
+            throw HStoreException.io("an earlier sync of the data files failed", failure);
+        }
+    }
+
+    private SyncFailedException broken(SyncFailedException cause) {
+        failure = cause;
+        onSyncFailure.accept(cause);
+        return cause;
     }
 
     private FileHandle acquire(Entry entry) throws IOException {
         lock.lock();
         try {
             while (true) {
-                if (entry.closed) {
+                if (entry.closed || closed) {
                     throw new ClosedChannelException();
                 }
                 if (entry.handle != null) {
@@ -113,16 +145,21 @@ final class FilePool {
         }
     }
 
-    private static FileHandle openCreating(Path path) throws IOException {
+    private FileHandle openCreating(Path path) throws IOException {
         boolean created = !Files.exists(path);
         FileHandle handle = FileHandle.open(path);
         if (created) {
-            FileHandle.syncDirectory(path.getParent());
+            try {
+                FileHandle.syncDirectory(path.getParent());
+            } catch (SyncFailedException e) {
+                handle.close();
+                throw broken(e);
+            }
         }
         return handle;
     }
 
-        private void release(Entry entry) {
+    private void release(Entry entry) {
         lock.lock();
         try {
             if (--entry.users == 0) {
@@ -171,7 +208,8 @@ final class FilePool {
 
         private final Path path;
         private final AtomicLong written = new AtomicLong();
-        private final AtomicLong durable = new AtomicLong();
+        private final ReentrantLock forcing = new ReentrantLock();
+        private long durable;
         private FileHandle handle;
         private int users;
         private volatile boolean closed;
@@ -210,19 +248,16 @@ final class FilePool {
         }
 
         void force() throws IOException {
-            unsynced.remove(this);
-            long target = written.get();
-            if (durable.get() >= target) {
+            FileHandle leased;
+            try {
+                leased = acquire(this);
+            } catch (ClosedChannelException e) {
                 return;
             }
             try {
-                run(channel -> force(channel, target));
-            } catch (IOException e) {
-                if (closed) {
-                    return;
-                }
-                unsynced.add(this);
-                throw e;
+                force(leased);
+            } finally {
+                release(this);
             }
         }
 
@@ -230,25 +265,34 @@ final class FilePool {
             FilePool.this.close(this);
         }
 
-        private void force(FileChannel channel, long target) throws IOException {
-            if (durable.get() >= target) {
-                return;
+        private void force(FileHandle file) throws IOException {
+            forcing.lock();
+            try {
+                if (failure != null) {
+                    throw new SyncFailedException("an earlier sync of the data files failed");
+                }
+                long target = written.get();
+                if (durable < target) {
+                    try {
+                        file.sync(false);
+                    } catch (SyncFailedException e) {
+                        throw broken(e);
+                    }
+                    forces.incrementAndGet();
+                    durable = target;
+                }
+                unsynced.remove(this);
+                if (durable < written.get() && !closed) {
+                    unsynced.add(this);
+                }
+            } finally {
+                forcing.unlock();
             }
-            channel.force(false);
-            forces.incrementAndGet();
-            durable.accumulateAndGet(target, Math::max);
         }
 
-        private void retire(FileHandle handle) throws IOException {
-            long target = written.get();
-            try {
-                handle.run(channel -> force(channel, target));
-            } finally {
-                handle.close();
-            }
-            unsynced.remove(this);
-            if (durable.get() < written.get()) {
-                unsynced.add(this);
+        private void retire(FileHandle file) throws IOException {
+            try (file) {
+                force(file);
             }
         }
     }

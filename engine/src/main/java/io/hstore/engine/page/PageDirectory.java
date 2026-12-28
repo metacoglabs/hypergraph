@@ -81,6 +81,10 @@ final class PageDirectory implements AutoCloseable {
         return next;
     }
 
+    void rewrite() {
+        entries.rewrite(next);
+    }
+
     void force() {
         entries.force();
     }

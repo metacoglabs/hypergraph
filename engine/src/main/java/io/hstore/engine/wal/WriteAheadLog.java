@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,6 +53,8 @@ public final class WriteAheadLog implements AutoCloseable {
     private long activeStart;
     private long end;
     private boolean dirty;
+    private volatile Throwable failure;
+    private volatile boolean closed;
 
     private WriteAheadLog(Path directory, long segmentBytes, CrashPoint.Injector faults) {
         this.directory = directory;
@@ -71,7 +74,7 @@ public final class WriteAheadLog implements AutoCloseable {
 
     private void restore() {
         try {
-            Files.createDirectories(directory);
+            FileHandle.createDirectories(directory);
             try (Stream<Path> listing = Files.list(directory)) {
                 listing.filter(path -> path.getFileName().toString().endsWith(".wal"))
                         .forEach(path -> segments.put(startOf(path), path));
@@ -87,10 +90,9 @@ public final class WriteAheadLog implements AutoCloseable {
             activeStart = last.getKey();
             active = FileHandle.open(last.getValue());
             long length = validEnd - activeStart;
-            active.run(channel -> {
-                channel.truncate(length);
-                channel.force(true);
-            });
+            active.run(channel -> channel.truncate(length));
+            active.rewrite(length);
+            active.sync(true);
             end = validEnd;
         } catch (IOException e) {
             throw new UncheckedIOException("cannot open write-ahead log " + directory, e);
@@ -106,70 +108,142 @@ public final class WriteAheadLog implements AutoCloseable {
         return directory.resolve("%016x.wal".formatted(start));
     }
 
+    private record Batch(MemorySegment bytes, long next) {
+    }
+
     public long append(List<WalRecord> records) {
-        ByteCursor batch = ByteCursor.growable(4096);
         lock.lock();
         try {
-            long first = end;
-            long lsn = end;
-            for (WalRecord record : records) {
-                long frameStart = batch.position();
-                batch.putInt(0).putInt(0).putLong(lsn).putByte(WalRecord.typeOf(record)).putLong(record.txnId());
-                WalRecord.writePayload(batch, record);
-                int payload = Math.toIntExact(batch.position() - frameStart - HEADER);
-                int crc = Checksums.crc32c(batch.segment(), frameStart + 8, HEADER - 8 + payload);
-                long resume = batch.position();
-                batch.position(frameStart).putInt(payload).putInt(crc).position(resume);
-                lsn += HEADER + payload;
+            requireHealthy();
+            Batch batch = encode(records);
+            if (!needsRoll(batch)) {
+                return write(batch);
             }
-            write(batch.written());
-            end = lsn;
-            bytesAppended.addAndGet(lsn - first);
-            return first;
         } finally {
             lock.unlock();
         }
+        syncing.lock();
+        try {
+            lock.lock();
+            try {
+                requireHealthy();
+                Batch batch = encode(records);
+                if (needsRoll(batch)) {
+                    roll();
+                }
+                return write(batch);
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            syncing.unlock();
+        }
+    }
+
+    private Batch encode(List<WalRecord> records) {
+        ByteCursor batch = ByteCursor.growable(4096);
+        long lsn = end;
+        for (WalRecord record : records) {
+            long frameStart = batch.position();
+            batch.putInt(0).putInt(0).putLong(lsn).putByte(WalRecord.typeOf(record)).putLong(record.txnId());
+            WalRecord.writePayload(batch, record);
+            int payload = Math.toIntExact(batch.position() - frameStart - HEADER);
+            int crc = Checksums.crc32c(batch.segment(), frameStart + 8, HEADER - 8 + payload);
+            long resume = batch.position();
+            batch.position(frameStart).putInt(payload).putInt(crc).position(resume);
+            lsn += HEADER + payload;
+        }
+        return new Batch(batch.written(), lsn);
+    }
+
+    private boolean needsRoll(Batch batch) {
+        return active == null || (end - activeStart > 0 && end - activeStart + batch.bytes().byteSize() > segmentBytes);
     }
 
     public long append(WalRecord record) {
         return append(List.of(record));
     }
 
-    private void write(MemorySegment bytes) {
+    private long write(Batch batch) {
+        ByteBuffer buffer = batch.bytes().asByteBuffer();
+        long position = end - activeStart;
         try {
-            if (active == null || (end - activeStart > 0 && end - activeStart + bytes.byteSize() > segmentBytes)) {
-                roll();
-            }
-            ByteBuffer buffer = bytes.asByteBuffer();
-            long position = end - activeStart;
             active.run(channel -> {
                 while (buffer.hasRemaining()) {
                     channel.write(buffer, position + buffer.position());
                 }
             });
-            dirty = true;
         } catch (IOException e) {
+            discardUnfinished();
             throw HStoreException.io("write-ahead log append failed", e);
         }
+        long first = end;
+        end = batch.next();
+        bytesAppended.addAndGet(end - first);
+        dirty = true;
+        return first;
     }
 
-    private void roll() throws IOException {
-        if (active != null) {
-            active.run(channel -> channel.force(true));
-            active.close();
+    private void discardUnfinished() {
+        long length = end - activeStart;
+        try {
+            active.run(channel -> {
+                if (channel.size() > length) {
+                    channel.truncate(length);
+                }
+            });
+        } catch (IOException e) {
+            fail(e);
         }
-        activeStart = end;
-        Path path = pathFor(activeStart);
-        active = FileHandle.open(path);
-        segments.put(activeStart, path);
-        syncDirectory();
     }
 
-    private void syncDirectory() {
-        try (FileChannel listing = FileHandle.channel(directory, StandardOpenOption.READ)) {
-            listing.force(true);
-        } catch (IOException unsupported) {
-            LOG.log(System.Logger.Level.DEBUG, "directory sync is not supported for " + directory, unsupported);
+    public void fail(Throwable cause) {
+        lock.lock();
+        try {
+            if (failure == null) {
+                failure = cause;
+                LOG.log(System.Logger.Level.ERROR, "the write-ahead log is closed to writes until the database is restarted", cause);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean failed() {
+        return failure != null;
+    }
+
+    public void requireHealthy() {
+        if (closed) {
+            throw HStoreException.io("the write-ahead log is closed", new ClosedChannelException());
+        }
+        if (failure != null) {
+            throw HStoreException.io("the database stopped accepting writes after a storage failure; restart it", failure);
+        }
+    }
+
+    private void roll() {
+        try {
+            FileHandle previous = active;
+            if (previous != null) {
+                previous.sync(true);
+            }
+            Path path = pathFor(end);
+            active = FileHandle.open(path);
+            activeStart = end;
+            segments.put(activeStart, path);
+            FileHandle.syncDirectory(directory);
+            if (previous != null) {
+                previous.close();
+            }
+        } catch (IOException e) {
+            if (FileHandle.isSyncFailure(e)) {
+                fail(e);
+            }
+            throw HStoreException.io("write-ahead log cannot start a new segment", e);
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            throw thrown;
         }
     }
 
@@ -179,6 +253,7 @@ public final class WriteAheadLog implements AutoCloseable {
             FileHandle target;
             lock.lock();
             try {
+                requireHealthy();
                 if (!dirty || active == null) {
                     return;
                 }
@@ -196,27 +271,13 @@ public final class WriteAheadLog implements AutoCloseable {
     private void force(FileHandle target) {
         try {
             faults.reach(CrashPoint.WAL_FORCE);
-            target.run(channel -> channel.force(false));
+            target.sync(false);
         } catch (IOException e) {
-            if (unforced(target)) {
-                throw HStoreException.io("write-ahead log sync failed", e);
-            }
-        } catch (RuntimeException | Error failure) {
-            unforced(target);
-            throw failure;
-        }
-    }
-
-    private boolean unforced(FileHandle target) {
-        lock.lock();
-        try {
-            if (target != active) {
-                return false;
-            }
-            dirty = true;
-            return true;
-        } finally {
-            lock.unlock();
+            fail(e);
+            throw HStoreException.io("write-ahead log sync failed", e);
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            throw thrown;
         }
     }
 
@@ -224,6 +285,18 @@ public final class WriteAheadLog implements AutoCloseable {
         lock.lock();
         try {
             return end;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void requireFrom(long lsn) {
+        lock.lock();
+        try {
+            if (!segments.isEmpty() && segments.firstKey() > lsn) {
+                throw HStoreException.corruptLog(lsn, "the write-ahead log starts at " + segments.firstKey()
+                        + ", after the last readable checkpoint; opening would silently drop transactions");
+            }
         } finally {
             lock.unlock();
         }
@@ -274,10 +347,16 @@ public final class WriteAheadLog implements AutoCloseable {
     public void close() {
         lock.lock();
         try {
+            closed = true;
             if (active != null) {
-                active.run(channel -> channel.force(true));
-                active.close();
-                active = null;
+                try {
+                    if (!failed()) {
+                        active.sync(true);
+                    }
+                } finally {
+                    active.close();
+                    active = null;
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -293,6 +372,7 @@ public final class WriteAheadLog implements AutoCloseable {
         private long lsn;
         private Positioned next;
         private boolean finished;
+        private boolean opened;
         private final ByteBuffer header = ByteBuffer.allocate(HEADER);
         private final boolean decode;
         private ByteBuffer body = ByteBuffer.allocate(4096);
@@ -342,6 +422,11 @@ public final class WriteAheadLog implements AutoCloseable {
                     throw new UncheckedIOException(e);
                 }
                 segmentStart = entry.getKey();
+                if (opened && lsn < segmentStart) {
+                    throw HStoreException.corruptLog(lsn, "write-ahead log segment " + entry.getValue().getFileName()
+                            + " starts after a gap; replay would silently drop transactions");
+                }
+                opened = true;
                 lsn = Math.max(lsn, segmentStart);
                 return true;
             }

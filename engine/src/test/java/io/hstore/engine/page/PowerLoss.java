@@ -114,6 +114,7 @@ public final class PowerLoss implements AutoCloseable {
     private final Set<Path> baseline;
     private final Map<Path, Tracked> files = new HashMap<>();
     private Predicate<Event> trigger = _ -> false;
+    private Predicate<Event> failure = _ -> false;
     private long events;
     private boolean crashed;
     private Set<Path> atCrash;
@@ -137,6 +138,10 @@ public final class PowerLoss implements AutoCloseable {
 
     public synchronized void crashOn(Predicate<Event> when) {
         trigger = when;
+    }
+
+    public synchronized void failOn(Predicate<Event> when) {
+        failure = when;
     }
 
     public synchronized long events() {
@@ -300,12 +305,20 @@ public final class PowerLoss implements AutoCloseable {
         if (crashed) {
             return io.run();
         }
-        event(Kind.WRITE, file);
+        boolean fails = event(Kind.WRITE, file);
         ByteBuffer copy = source.duplicate();
-        int written = io.run();
+        int limit = source.limit();
+        if (fails) {
+            source.limit(source.position() + source.remaining() / 2);
+        }
+        int written = source.hasRemaining() ? io.run() : 0;
+        source.limit(limit);
         byte[] bytes = new byte[written];
         copy.get(bytes);
         files.get(file).pending.add(new Write(position, bytes));
+        if (fails) {
+            throw new IOException("injected: no space left for " + file);
+        }
         return written;
     }
 
@@ -314,7 +327,9 @@ public final class PowerLoss implements AutoCloseable {
             io.run();
             return;
         }
-        event(Kind.TRUNCATE, file);
+        if (event(Kind.TRUNCATE, file)) {
+            throw new IOException("injected: cannot truncate " + file);
+        }
         io.run();
         files.get(file).pending.add(new Truncate(size));
     }
@@ -324,7 +339,12 @@ public final class PowerLoss implements AutoCloseable {
             io.run();
             return;
         }
-        event(directory ? Kind.DIRECTORY_FORCE : Kind.FORCE, file);
+        if (event(directory ? Kind.DIRECTORY_FORCE : Kind.FORCE, file)) {
+            if (!directory) {
+                files.get(file).pending.clear();
+            }
+            throw new IOException("injected: cannot sync " + file);
+        }
         io.run();
         if (directory) {
             files.forEach((path, tracked) -> tracked.entryDurable |= file.equals(path.getParent()));
@@ -350,7 +370,9 @@ public final class PowerLoss implements AutoCloseable {
         if (crashed) {
             return;
         }
-        event(Kind.MAPPED_FORCE, file);
+        if (event(Kind.MAPPED_FORCE, file)) {
+            throw new UncheckedIOException(new IOException("injected: cannot sync " + file));
+        }
         Tracked tracked = files.get(file);
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
             if (tracked.durable.length != channel.size()) {
@@ -365,13 +387,14 @@ public final class PowerLoss implements AutoCloseable {
         }
     }
 
-    private void event(Kind kind, Path file) {
+    private boolean event(Kind kind, Path file) {
         events++;
         Event event = new Event(kind, file);
         if (trigger.test(event)) {
             cut();
             throw new Cut(event);
         }
+        return failure.test(event);
     }
 
     private void cut() {
@@ -403,7 +426,7 @@ public final class PowerLoss implements AutoCloseable {
         }
     }
 
-    private static Path key(Path path) {
+    public static Path key(Path path) {
         return path.toAbsolutePath().normalize();
     }
 

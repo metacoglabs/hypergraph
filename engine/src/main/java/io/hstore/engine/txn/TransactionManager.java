@@ -78,6 +78,7 @@ public final class TransactionManager {
     private final Storage storage;
     private final List<Derivation> derivations;
     private final AtomicReference<Retained> current;
+    private volatile Generation complete;
     private final AtomicReference<Generation> head;
     private final GroupCommitter committer;
     private final ConcurrentSkipListMap<Long, Retained> history = new ConcurrentSkipListMap<>();
@@ -105,11 +106,12 @@ public final class TransactionManager {
         this.storage = storage;
         this.derivations = Stream.concat(EngineDerivations.ALL.stream(), storage.derivations().stream()).toList();
         this.head = new AtomicReference<>(recovered);
-        this.committer = new GroupCommitter(this::makeDurable);
+        this.committer = new GroupCommitter(this::makeDurable, storage.wal()::fail);
         this.atoms = new AtomicLong(recovered.nextAtom());
         this.txns = new AtomicLong(recovered.nextTxn());
         retained.forEach(this::retain);
         this.current = new AtomicReference<>(retain(recovered));
+        this.complete = recovered;
         commitEnds.put(recovered.id(), storage.wal().end());
     }
 
@@ -123,6 +125,10 @@ public final class TransactionManager {
 
     public Generation current() {
         return current.get().generation();
+    }
+
+    public Generation complete() {
+        return complete;
     }
 
     public Collection<Generation> history() {
@@ -371,7 +377,11 @@ public final class TransactionManager {
     }
 
     void logAbort(long txnId) {
-        storage.wal().append(List.of(new WalRecord.Abort(txnId)));
+        try {
+            storage.wal().append(List.of(new WalRecord.Abort(txnId)));
+        } catch (HStoreException failure) {
+            LOG.log(System.Logger.Level.DEBUG, "could not log the abort of transaction " + txnId, failure);
+        }
     }
 
     void discard(long[] spilled) {
@@ -476,6 +486,7 @@ public final class TransactionManager {
             if (!event.isEmpty()) {
                 storage.feed().append(event);
             }
+            complete = next;
             trimHistory();
             storage.faults().reach(CrashPoint.CATALOG_PUBLISH);
         }, provisional.length > 0);
@@ -512,14 +523,14 @@ public final class TransactionManager {
     }
 
     private void awaitRoom() {
-        if (unwritten.get() <= storage.writeBufferBytes() || recountUnwritten() <= storage.writeBufferBytes()) {
+        if (storage.wal().failed() || unwritten.get() <= storage.writeBufferBytes() || recountUnwritten() <= storage.writeBufferBytes()) {
             return;
         }
         full.run();
         long deadline = System.nanoTime() + ROOM_WAIT_NANOS;
         roomLock.lock();
         try {
-            while (unwritten.get() > storage.writeBufferBytes() && !stopped) {
+            while (unwritten.get() > storage.writeBufferBytes() && !stopped && !storage.wal().failed()) {
                 long left = deadline - System.nanoTime();
                 if (left <= 0) {
                     LOG.log(System.Logger.Level.WARNING, "the write buffer stayed full for {0} s; committing anyway",
@@ -576,6 +587,7 @@ public final class TransactionManager {
             Generation rebound = rebound(head.get(), rebinding);
             head.set(rebound);
             current.set(retain(rebound));
+            complete = rebound;
             return null;
         });
         recountUnwritten();

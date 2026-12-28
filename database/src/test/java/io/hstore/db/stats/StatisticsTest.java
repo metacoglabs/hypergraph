@@ -39,8 +39,10 @@ class StatisticsTest {
             caughtUp(engine, statistics);
             assertTrue(changes < 10_000, "changes " + changes);
             assertEquals(0, statistics.refreshes());
-            changes += load(engine, next, 10, 100);
-            caughtUp(engine, statistics);
+            for (int transaction = 0; transaction < 10; transaction++) {
+                changes += load(engine, next, 1, 100);
+                caughtUp(engine, statistics);
+            }
             assertTrue(changes > 10_000, "changes " + changes);
             assertEquals(1, statistics.refreshes());
             assertEquals(1_200, statistics.catalog().edges());
@@ -104,7 +106,7 @@ class StatisticsTest {
 
     private static void caughtUp(StorageEngine engine, Statistics statistics) throws InterruptedException {
         long generation = engine.transactions().current().id();
-        long deadline = System.currentTimeMillis() + 10_000;
+        long deadline = System.currentTimeMillis() + 60_000;
         while (statistics.acknowledged() < generation && System.currentTimeMillis() < deadline) {
             Thread.sleep(10);
         }

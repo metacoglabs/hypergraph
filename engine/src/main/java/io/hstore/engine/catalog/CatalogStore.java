@@ -39,7 +39,7 @@ public final class CatalogStore {
     public static CatalogStore open(Path directory) {
         CatalogStore store = new CatalogStore(directory);
         try {
-            Files.createDirectories(store.generations);
+            FileHandle.createDirectories(store.generations);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -54,15 +54,36 @@ public final class CatalogStore {
         return files().map(this::read).flatMap(Optional::stream).findFirst();
     }
 
+    public Optional<CatalogImage> restore() {
+        Optional<CatalogImage> latest = loadLatest();
+        latest.map(image -> pathFor(image.current().id())).filter(Files::exists).ifPresent(file -> {
+            try {
+                writeDurably(file, Files.readAllBytes(file));
+            } catch (IOException e) {
+                throw new UncheckedIOException("cannot read catalog file " + file, e);
+            }
+            point(file);
+        });
+        return latest;
+    }
+
+    private Path pathFor(long generation) {
+        return generations.resolve("%016x.cat".formatted(generation));
+    }
+
+    private void point(Path file) {
+        writeDurably(manifest, file.getFileName().toString().getBytes(StandardCharsets.UTF_8));
+    }
+
     public void publish(CatalogImage image) {
         ByteCursor body = ByteCursor.growable(4096);
         image.writeTo(body);
         MemorySegment payload = body.written();
         ByteCursor file = ByteCursor.growable(Math.toIntExact(payload.byteSize() + 16));
         file.putInt(MAGIC).putInt(Checksums.crc32c(payload)).putLong(payload.byteSize()).putSegment(payload);
-        Path target = generations.resolve("%016x.cat".formatted(image.current().id()));
+        Path target = pathFor(image.current().id());
         writeDurably(target, file.toByteArray());
-        writeDurably(manifest, target.getFileName().toString().getBytes(StandardCharsets.UTF_8));
+        point(target);
         files().skip(RETAINED_FILES).forEach(this::deleteQuietly);
     }
 
@@ -117,9 +138,9 @@ public final class CatalogStore {
         try {
             try (FileChannel channel = FileHandle.channel(temporary, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                     StandardOpenOption.TRUNCATE_EXISTING)) {
-                channel.write(ByteBuffer.wrap(bytes));
-                channel.force(true);
+                FileHandle.write(channel, ByteBuffer.wrap(bytes));
             }
+            FileHandle.sync(temporary, true);
             try {
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {

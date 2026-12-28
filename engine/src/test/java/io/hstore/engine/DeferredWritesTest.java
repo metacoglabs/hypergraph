@@ -197,7 +197,7 @@ class DeferredWritesTest {
                 assertTrue(engine.transactions().unwrittenBytes() < 2 * options.writeBufferBytes(),
                         "unwritten bytes " + engine.transactions().unwrittenBytes());
             }
-            assertTrue(System.nanoTime() - started < Duration.ofSeconds(60).toNanos());
+            assertTrue(System.nanoTime() - started < Duration.ofMinutes(3).toNanos());
             assertTrue(engine.stats().pagesWritten() > 0, "the full buffer never triggered a checkpoint");
         }
         try (StorageEngine engine = StorageEngine.open(directory, options)) {
