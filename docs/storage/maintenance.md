@@ -111,7 +111,7 @@ stateDiagram-v2
     SEALED --> COMPACTING: chosen as victim (live < bytes × ratio)
     COMPACTING --> SEALED: reopened after a crash mid-compaction
     COMPACTING --> RETIRED: live pages moved, retiredAt = current generation
-    RETIRED --> [*]: reclaim(): file deleted after a checkpoint, once oldestPinned > retiredAt
+    RETIRED --> [*]: reclaim(): file deleted after a checkpoint, once the directory points at no page in it and oldestPinned > retiredAt
 ```
 
 `SegmentState.canTransitionTo` allows only the next state, plus `COMPACTING → SEALED`. `SegmentInfo.withState` throws on anything else. `PageStore.open` turns a `COMPACTING` segment back into `SEALED`, so a compaction cut short by a crash leaves the segment a candidate for the next pass. Only one segment is `ACTIVE` at a time: the one `PageStore.allocate` appends to. It is never chosen as a victim, but a compaction pass can seal it first (see [Compaction](#compaction)), and the next allocation then rolls to a new segment.
@@ -247,20 +247,23 @@ Nothing here takes the commit lock and nothing commits. Commits carry on while p
 node cache, whose entries are keyed by page number and stay valid, and retained history keeps working because old
 generations reach the moved pages through the same directory.
 
-Moves are not written to the WAL. If the engine crashes before the checkpoint that follows a compaction, recovery replays the commits since the previous checkpoint and writes their original addresses back into the directory. Those addresses are in the victims, which are only deleted after that checkpoint, so they still hold the same bytes. The copies made before the crash become unreferenced space in the active segment, and the victims are picked again by a later pass. `CompactionTest` crashes at `COMPACTION_MOVE` and `COMPACTION_RETIRE`, with and without losing the directory writes made since the last checkpoint, and checks the data after reopening and after another compaction.
+Moves are not written to the WAL. If the engine crashes before the checkpoint that follows a compaction, recovery finds each page at whichever address the directory kept. If the new address survived, the copy there was synced before the directory pointed at it, and recovery keeps it. If it didn't, the old address is in a victim, which is only deleted after that checkpoint, so it still holds the same bytes. Copies nothing points at become unreferenced space, and a later pass picks the victims again. `CompactionTest` crashes at `COMPACTION_MOVE` and `COMPACTION_RETIRE`, with and without losing the directory writes made since the last checkpoint, and checks the data after reopening and after another compaction.
 
 #### Interaction with running transactions
 
 Compaction doesn't change any root, so transactions that started before it commit exactly as they would have without it, on the fast path or by rebasing.
 
 That includes bulk loads. Pages that `Transaction.load` writes before commit already have directory entries, so a
-victim's scan finds and moves them like any other page, and the transaction commits normally afterwards.
+victim's scan finds and moves them like any other page, and the transaction commits normally afterwards. Its log
+records still name the old addresses. If the database crashes after the commit and recovery replays those records, it checks the page at the directory's address against the logged checksum
+and keeps that address when they match ([recovery](../transactions/wal-and-recovery.md)).
 
 ### Reclaim
 
-`Compactor.reclaim()` deletes the file and catalog entry of every `RETIRED` segment, but only when both of these hold:
+`Compactor.reclaim()` deletes the file and catalog entry of every `RETIRED` segment, but only when all of these hold:
 
-* a checkpoint has completed since the segment was retired (`Checkpointer.completed()`), so the new directory entries are durable and the WAL no longer holds commits whose addresses point into it; and
+* a checkpoint has completed since the segment was retired (`Checkpointer.completed()`), so the new directory entries are durable;
+* the directory points at no page in it; and
 * no generation is pinned, or `oldestPinned() > retiredAt`.
 
 Retained history no longer holds a segment back. Old generations reach moved pages through the directory like everything else, so `AT GENERATION` and `AS OF` keep working after the victims are gone.

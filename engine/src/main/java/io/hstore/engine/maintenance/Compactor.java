@@ -106,8 +106,10 @@ public final class Compactor {
     public List<Integer> reclaim() {
         OptionalLong pinned = transactions.oldestPinned();
         long checkpoints = checkpointer.completed();
+        Map<Integer, Long> liveBytes = pages.liveBytes();
         List<Integer> reclaimable = pages.segments().stream()
                 .filter(segment -> segment.state() == SegmentState.RETIRED)
+                .filter(segment -> !liveBytes.containsKey(segment.id()))
                 .filter(segment -> pinned.isEmpty() || pinned.getAsLong() > segment.retiredAt())
                 .filter(segment -> checkpoints > retiredBeforeCheckpoint.getOrDefault(segment.id(), -1L))
                 .map(SegmentInfo::id)

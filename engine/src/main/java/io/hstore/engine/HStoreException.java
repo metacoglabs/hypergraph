@@ -94,7 +94,7 @@ public sealed abstract class HStoreException extends RuntimeException {
         private final long pageId;
 
         CorruptPage(long pageId, String message) {
-            super(message + " [page " + PageId.unpack(pageId) + "]", null);
+            super(pageId == PageId.NONE ? message : message + " [page " + PageId.unpack(pageId) + "]", null);
             this.pageId = pageId;
         }
 

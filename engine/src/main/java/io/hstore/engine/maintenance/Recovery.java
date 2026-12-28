@@ -11,6 +11,7 @@ import io.hstore.engine.catalog.RootVector;
 import io.hstore.engine.catalog.SlotRegistry;
 import io.hstore.engine.feed.ChangeFeed;
 import io.hstore.engine.page.Checksums;
+import io.hstore.engine.page.PageAddress;
 import io.hstore.engine.page.PageHeader;
 import io.hstore.engine.page.PageStore;
 import io.hstore.engine.tree.NodeSource;
@@ -101,23 +102,34 @@ public final class Recovery {
 
     private static void place(WalRecord record, PageStore pages) {
         switch (record) {
-            case WalRecord.Page page -> pages.place(page.pageId(), page.address());
-            case WalRecord.PageRef ref -> pages.place(ref.pageId(), ref.address());
+            case WalRecord.Page(long _, long pageId, long address, byte[] image) ->
+                    place(pageId, address, image.length, Checksums.crc32c(MemorySegment.ofArray(image)), pages);
+            case WalRecord.PageRef(long _, long pageId, long address, int length, int checksum) -> place(pageId, address, length, checksum, pages);
             default -> {
             }
+        }
+    }
+
+    private static void place(long pageId, long logged, int length, int checksum, PageStore pages) {
+        long known = pages.addressOrNone(pageId);
+        boolean moved = known != PageAddress.NONE && known != logged && holds(pageId, length, checksum, pages);
+        pages.place(pageId, moved ? known : logged);
+    }
+
+    private static boolean holds(long pageId, int length, int checksum, PageStore pages) {
+        try {
+            MemorySegment page = pages.read(pageId);
+            PageHeader.verify(page, pageId);
+            return page.byteSize() >= length && Checksums.crc32c(page, 0, length) == checksum;
+        } catch (RuntimeException _) {
+            return false;
         }
     }
 
     private static boolean intact(List<WalRecord> records, PageStore pages) {
         for (WalRecord record : records) {
             if (record instanceof WalRecord.PageRef(long _, long pageId, long _, int length, int checksum)) {
-                try {
-                    MemorySegment page = pages.read(pageId);
-                    PageHeader.verify(page, pageId);
-                    if (page.byteSize() < length || Checksums.crc32c(page, 0, length) != checksum) {
-                        return false;
-                    }
-                } catch (RuntimeException _) {
+                if (!holds(pageId, length, checksum, pages)) {
                     return false;
                 }
                 pages.rewrite(pageId, length);

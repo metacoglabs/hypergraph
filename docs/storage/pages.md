@@ -255,7 +255,7 @@ xxd -s $((64 + 1234 * 8)) -l 8 -g 8 -e data/segments/pages.ref
 | Contents | Node images packed back to back. Each image starts on a 64-byte boundary and occupies ⌈length / 64⌉ units. The bytes after an image up to the next boundary are never written (file holes or zeros). |
 | Capacity | Grows with the store. A new segment gets 8 MiB, doubled for as long as the result is at most an eighth of the bytes in the store's other segments (retired ones not counted) and at most `maximumUnits = min(2²⁴, pagesPerSegment × pageSize / 64)`. With the defaults (16 KiB × 16 384) the maximum is 256 MiB, so segments are 8 MiB until the store holds 128 MiB, 16 MiB from there, and 256 MiB from 2 GiB on. A store that shrinks after compaction gets small segments again. |
 | Mutability | Append-only. A byte range, once written, is never rewritten. Old images become garbage when no retained generation references them, and are removed by deleting whole segments ([maintenance.md](maintenance.md)). |
-| Id assignment | `segments.lastKey() + 1` |
+| Id assignment | one more than the highest id on disk or in the last catalog image, or handed out since opening |
 
 `SegmentInfo(id, state, pages, units, retiredAt)` (`page/SegmentInfo.java`) tracks each segment:
 
@@ -264,7 +264,7 @@ xxd -s $((64 + 1234 * 8)) -l 8 -g 8 -e data/segments/pages.ref
 * `state` is `ACTIVE`, `SEALED`, `COMPACTING` or `RETIRED`.
 * `retiredAt` is the generation at which the segment was retired.
 
-The list is persisted in each catalog image ([catalog-and-generations.md](catalog-and-generations.md#catalog-images-checkpoints)) and restored by `PageStore.open`. On open, each `.seg` file found on disk gets `units = max(recorded units, ⌈file size / 64⌉)`. A file with no catalog entry (for example, one created after the last checkpoint and abandoned by a crash) is registered as `SEALED` with `pages = units = ⌈file size / 64⌉`. That is an upper bound on its image count, so its live ratio is underestimated and the segment stays a compaction candidate instead of being stranded. The newest `ACTIVE` segment resumes allocation at its recorded `units`.
+The list is persisted in each catalog image ([catalog-and-generations.md](catalog-and-generations.md#catalog-images-checkpoints)) and restored by `PageStore.open`. On open, each `.seg` file found on disk gets `units = max(recorded units, ⌈file size / 64⌉)`. A file with no catalog entry (for example, one created after the last checkpoint and abandoned by a crash) is registered as `SEALED` with `pages = units = ⌈file size / 64⌉`. That is an upper bound on its image count, so its live ratio is underestimated and the segment stays a compaction candidate instead of being stranded. The newest `ACTIVE` segment resumes allocation at its recorded `units`. A deleted segment's id is not handed out while the catalog image may still list it: after a crash, a new file under that id would take over the old segment's `RETIRED` state.
 
 ### Allocation (`PageStore.allocate(length)`)
 

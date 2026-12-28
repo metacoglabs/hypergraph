@@ -37,12 +37,14 @@ import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PowerLossTest {
 
-    private static final int STEPS = 16;
+    private static final int STEPS = 20;
+    private static final int SPILLED = 20_000;
     private static final int CRASHES = 4;
     private static final int SECOND_CRASH_ODDS = 80;
 
@@ -128,6 +130,40 @@ class PowerLossTest {
             assertEquals(0, engine.recovery().discardedCommits());
             assertEquals(6_000, (long) engine.read(snapshot -> snapshot.requireEdge(edge).size()));
             engine.verifyReferences();
+        }
+    }
+
+    static Stream<Arguments> tearsInEachMode() {
+        return Stream.of(WalMode.values()).flatMap(mode -> Stream.of(PowerLoss.Tear.values()).map(tear -> Arguments.of(mode, tear)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("tearsInEachMode")
+    void pagesMovedWhileTheirLoadWasOpenSurvive(WalMode mode, PowerLoss.Tear tear) {
+        EngineOptions options = options(Durability.SYNC, mode);
+        List<Incidence> members = LongStream.range(0, 20_000).mapToObj(i -> Incidence.of(i * 7)).toList();
+        long edge;
+        try (PowerLoss loss = PowerLoss.watch(directory)) {
+            StorageEngine engine = StorageEngine.open(directory, options);
+            edge = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            Transaction load = engine.begin();
+            try (Transaction dropped = engine.begin()) {
+                dropped.load(edge, members);
+            }
+            load.load(edge, members);
+            engine.checkpoint();
+            assertFalse(engine.compact().compacted().isEmpty());
+            load.commit();
+            loss.powerOff();
+            engine.halt();
+            loss.restore(tear, new Random(tear.ordinal()));
+        }
+        for (int open = 0; open < 2; open++) {
+            try (StorageEngine engine = StorageEngine.open(directory, options)) {
+                assertEquals(0, engine.recovery().discardedCommits());
+                assertEquals(members, engine.read(snapshot -> snapshot.requireEdge(edge).stream().toList()));
+                engine.verifyReferences();
+            }
         }
     }
 
@@ -314,16 +350,23 @@ class PowerLossTest {
     private static void workload(StorageEngine engine, PowerLoss loss, History history, long seed) {
         Random random = new Random(seed);
         for (int step = 0; step < STEPS && !loss.crashed(); step++) {
-            int roll = step == 0 ? 0 : random.nextInt(100);
+            int roll = switch (step) {
+                case 0, 2, 3, 4 -> 0;
+                case 1 -> 80;
+                case 5 -> 75;
+                default -> random.nextInt(100);
+            };
             try {
                 if (roll < 50) {
-                    commit(engine, loss, history, random, 0, false);
+                    commit(engine, loss, history, random, 0, false, false);
                 } else if (roll < 65) {
-                    commit(engine, loss, history, random, random.nextBoolean() ? 300 : 5_000, false);
+                    commit(engine, loss, history, random, random.nextBoolean() ? 300 : 5_000, false, false);
                 } else if (roll < 73) {
-                    commit(engine, loss, history, random, 0, true);
-                } else if (roll < 80) {
-                    abandon(engine, history, random.nextBoolean() ? 0 : 5_000);
+                    commit(engine, loss, history, random, 0, true, false);
+                } else if (roll < 77) {
+                    commit(engine, loss, history, random, SPILLED, false, true);
+                } else if (roll < 83) {
+                    abandon(engine, history, step > 1 && random.nextBoolean() ? 0 : SPILLED);
                 } else if (roll < 92) {
                     engine.checkpoint();
                     if (!loss.crashed()) {
@@ -343,7 +386,8 @@ class PowerLossTest {
         }
     }
 
-    private static void commit(StorageEngine engine, PowerLoss loss, History history, Random random, int members, boolean drop) {
+    private static void commit(StorageEngine engine, PowerLoss loss, History history, Random random, int members, boolean drop,
+                               boolean compactFirst) {
         int index = history.commits.size();
         List<Commit> alive = alive(history.commits, index);
         long victim = drop && !alive.isEmpty() ? alive.get(random.nextInt(alive.size())).bulk() : 0;
@@ -357,11 +401,18 @@ class PowerLossTest {
             long bulk = 0;
             if (members > 0) {
                 bulk = txn.createEdge(EngineTest.EDGE, EdgeKind.SET);
-                long first = 1_000_000L + index * 10_000L;
-                txn.load(bulk, LongStream.range(first, first + members).mapToObj(Incidence::of).toList());
+                long first = 1_000_000L + index * 100_000L;
+                txn.load(bulk, LongStream.range(0, members).mapToObj(i -> Incidence.of(first + i * 7)).toList());
             }
             if (victim != 0) {
                 txn.delete(victim);
+            }
+            if (compactFirst) {
+                boolean moved = !engine.compact().compacted().isEmpty();
+                assertTrue(moved || index > 4, "no segment was compacted while the load was open");
+                if (!loss.crashed()) {
+                    history.checkpointed = history.acknowledged;
+                }
             }
             history.commits.add(new Commit(key, node, bulk, members, victim));
             txn.commit();
@@ -378,7 +429,7 @@ class PowerLossTest {
             txn.createNode(EngineTest.NODE, key);
             if (members > 0) {
                 long bulk = txn.createEdge(EngineTest.EDGE, EdgeKind.SET);
-                txn.load(bulk, LongStream.range(5_000_000L, 5_000_000L + members).mapToObj(Incidence::of).toList());
+                txn.load(bulk, LongStream.range(0, members).mapToObj(i -> Incidence.of(5_000_000L + i * 7)).toList());
             }
             txn.abort();
         }
@@ -508,6 +559,7 @@ class PowerLossTest {
 
     private static EngineOptions options(Durability durability, WalMode mode) {
         return EngineTest.small().withDurability(durability).withWalMode(mode).withWalSegmentBytes(48 << 10)
-                .withCheckpointWalBytes(Long.MAX_VALUE).withMaintenanceInterval(Duration.ofHours(1));
+                .withCheckpointWalBytes(Long.MAX_VALUE).withCompactionLiveRatio(0.95).withHistoryLimit(2)
+                .withMaintenanceInterval(Duration.ofHours(1));
     }
 }
