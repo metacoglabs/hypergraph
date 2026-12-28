@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,6 +53,7 @@ public final class WriteAheadLog implements AutoCloseable {
     private long activeStart;
     private long end;
     private boolean dirty;
+    private volatile Throwable failure;
 
     private WriteAheadLog(Path directory, long segmentBytes, CrashPoint.Injector faults) {
         this.directory = directory;
@@ -89,7 +91,7 @@ public final class WriteAheadLog implements AutoCloseable {
             long length = validEnd - activeStart;
             active.run(channel -> {
                 channel.truncate(length);
-                channel.force(true);
+                FileHandle.force(channel, true);
             });
             end = validEnd;
         } catch (IOException e) {
@@ -110,6 +112,7 @@ public final class WriteAheadLog implements AutoCloseable {
         ByteCursor batch = ByteCursor.growable(4096);
         lock.lock();
         try {
+            requireHealthy();
             long first = end;
             long lsn = end;
             for (WalRecord record : records) {
@@ -149,20 +152,66 @@ public final class WriteAheadLog implements AutoCloseable {
             });
             dirty = true;
         } catch (IOException e) {
+            if (FileHandle.isSyncFailure(e)) {
+                fail(e);
+            } else {
+                discardUnfinished();
+            }
             throw HStoreException.io("write-ahead log append failed", e);
         }
     }
 
-    private void roll() throws IOException {
-        if (active != null) {
-            active.run(channel -> channel.force(true));
-            active.close();
+    private void discardUnfinished() {
+        if (active == null) {
+            return;
         }
-        activeStart = end;
-        Path path = pathFor(activeStart);
+        long length = end - activeStart;
+        try {
+            active.run(channel -> {
+                if (channel.size() > length) {
+                    channel.truncate(length);
+                }
+            });
+        } catch (IOException e) {
+            fail(e);
+        }
+    }
+
+    public void fail(Throwable cause) {
+        lock.lock();
+        try {
+            if (failure == null) {
+                failure = cause;
+                LOG.log(System.Logger.Level.ERROR, "the write-ahead log is closed to writes until the database is restarted", cause);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean failed() {
+        return failure != null;
+    }
+
+    public void requireHealthy() {
+        if (failure != null) {
+            throw HStoreException.io("the database stopped accepting writes after a storage failure; restart it", failure);
+        }
+    }
+
+    private void roll() throws IOException {
+        FileHandle previous = active;
+        if (previous != null) {
+            previous.run(channel -> FileHandle.force(channel, true));
+        }
+        Path path = pathFor(end);
         active = FileHandle.open(path);
+        activeStart = end;
         segments.put(activeStart, path);
         syncDirectory();
+        if (previous != null) {
+            previous.close();
+        }
     }
 
     private void syncDirectory() {
@@ -179,6 +228,7 @@ public final class WriteAheadLog implements AutoCloseable {
             FileHandle target;
             lock.lock();
             try {
+                requireHealthy();
                 if (!dirty || active == null) {
                     return;
                 }
@@ -196,25 +246,23 @@ public final class WriteAheadLog implements AutoCloseable {
     private void force(FileHandle target) {
         try {
             faults.reach(CrashPoint.WAL_FORCE);
-            target.run(channel -> channel.force(false));
+            target.run(channel -> FileHandle.force(channel, false));
         } catch (IOException e) {
-            if (unforced(target)) {
-                throw HStoreException.io("write-ahead log sync failed", e);
+            if (e instanceof ClosedChannelException && rolledAway(target)) {
+                return;
             }
-        } catch (RuntimeException | Error failure) {
-            unforced(target);
-            throw failure;
+            fail(e);
+            throw HStoreException.io("write-ahead log sync failed", e);
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            throw thrown;
         }
     }
 
-    private boolean unforced(FileHandle target) {
+    private boolean rolledAway(FileHandle target) {
         lock.lock();
         try {
-            if (target != active) {
-                return false;
-            }
-            dirty = true;
-            return true;
+            return target != active && !failed();
         } finally {
             lock.unlock();
         }
@@ -275,9 +323,14 @@ public final class WriteAheadLog implements AutoCloseable {
         lock.lock();
         try {
             if (active != null) {
-                active.run(channel -> channel.force(true));
-                active.close();
-                active = null;
+                try {
+                    if (!failed()) {
+                        active.run(channel -> FileHandle.force(channel, true));
+                    }
+                } finally {
+                    active.close();
+                    active = null;
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);

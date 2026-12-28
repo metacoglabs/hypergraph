@@ -58,6 +58,7 @@ class GroupCommitterTest {
     @Test
     void aLoneCommitIsPublishedOnItsOwnThread() {
         GroupCommitter committer = new GroupCommitter((_, _) -> {
+        }, _ -> {
         });
         Appender appender = new Appender(committer);
         List<Thread> publishers = new ArrayList<>();
@@ -77,6 +78,7 @@ class GroupCommitterTest {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }, _ -> {
         });
         Appender appender = new Appender(committer);
         try (ExecutorService threads = Executors.newFixedThreadPool(8)) {
@@ -103,6 +105,7 @@ class GroupCommitterTest {
             if (calls.incrementAndGet() == 2) {
                 throw new IllegalStateException("disk full");
             }
+        }, _ -> {
         });
         Appender appender = new Appender(committer);
         committer.await(appender.append(() -> {
@@ -127,7 +130,8 @@ class GroupCommitterTest {
                     throw new UncheckedIOException(e);
                 }
             };
-            GroupCommitter committer = new GroupCommitter((_, _) -> write.run());
+            GroupCommitter committer = new GroupCommitter((_, _) -> write.run(), _ -> {
+        });
             Appender appender = new Appender(committer);
             appender.append(() -> Thread.currentThread().interrupt());
             GroupCommitter.Pending second = appender.append(write);

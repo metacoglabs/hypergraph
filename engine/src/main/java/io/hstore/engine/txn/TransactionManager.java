@@ -105,7 +105,7 @@ public final class TransactionManager {
         this.storage = storage;
         this.derivations = Stream.concat(EngineDerivations.ALL.stream(), storage.derivations().stream()).toList();
         this.head = new AtomicReference<>(recovered);
-        this.committer = new GroupCommitter(this::makeDurable);
+        this.committer = new GroupCommitter(this::makeDurable, storage.wal()::fail);
         this.atoms = new AtomicLong(recovered.nextAtom());
         this.txns = new AtomicLong(recovered.nextTxn());
         retained.forEach(this::retain);
@@ -371,7 +371,11 @@ public final class TransactionManager {
     }
 
     void logAbort(long txnId) {
-        storage.wal().append(List.of(new WalRecord.Abort(txnId)));
+        try {
+            storage.wal().append(List.of(new WalRecord.Abort(txnId)));
+        } catch (HStoreException failure) {
+            LOG.log(System.Logger.Level.DEBUG, "could not log the abort of transaction " + txnId, failure);
+        }
     }
 
     void discard(long[] spilled) {
@@ -512,14 +516,14 @@ public final class TransactionManager {
     }
 
     private void awaitRoom() {
-        if (unwritten.get() <= storage.writeBufferBytes() || recountUnwritten() <= storage.writeBufferBytes()) {
+        if (storage.wal().failed() || unwritten.get() <= storage.writeBufferBytes() || recountUnwritten() <= storage.writeBufferBytes()) {
             return;
         }
         full.run();
         long deadline = System.nanoTime() + ROOM_WAIT_NANOS;
         roomLock.lock();
         try {
-            while (unwritten.get() > storage.writeBufferBytes() && !stopped) {
+            while (unwritten.get() > storage.writeBufferBytes() && !stopped && !storage.wal().failed()) {
                 long left = deadline - System.nanoTime();
                 if (left <= 0) {
                     LOG.log(System.Logger.Level.WARNING, "the write buffer stayed full for {0} s; committing anyway",

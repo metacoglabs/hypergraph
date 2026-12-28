@@ -250,6 +250,23 @@ For those pages `PAGE_REFERENCES` halves device write volume and shrinks the log
 
 Under `ASYNC` the group committer still publishes commits strictly in order and readers still see only appended and published generations; only the `fsync` calls are skipped. Process crashes (as opposed to power or kernel failures) lose nothing in either mode, because the OS page cache survives the process.
 
+### When the disk fails
+
+A sync that fails is never tried again. Linux can drop the unwritten data, mark it clean and report success the next
+time, so a second attempt proves nothing. After a failed sync of the log, the data files, the page directory, the
+reference counts or the change feed, `WriteAheadLog.fail` closes the log. From then on:
+
+* commits, checkpoints and spills fail with `the database stopped accepting writes after a storage failure; restart it`;
+* reads keep working from what was already published;
+* closing the database releases its files and reports the failure.
+
+Restarting replays the log from the last checkpoint that was written completely. A commit that was refused with an I/O
+error may still be found in the log and applied then, so check before repeating it, or give it a request id.
+
+A write that fails, for example on a full disk, stops only the commit or checkpoint that made it. The log cuts off the
+partial record, and the next commit succeeds once there is room. If the partial record can't be cut off, the log closes
+as above. The payload files follow the same rule for their own syncs (`PayloadStore`).
+
 ## 8. Recovery
 
 `StorageEngine` constructor:

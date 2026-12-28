@@ -564,7 +564,8 @@ public final class HypergraphDatabase implements AutoCloseable {
         views.close();
         statistics.close();
         semantic.close();
-        engine.close();
-        payloads.close();
+        try (payloads) {
+            engine.close();
+        }
     }
 }

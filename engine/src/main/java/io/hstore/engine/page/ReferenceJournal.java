@@ -41,7 +41,7 @@ final class ReferenceJournal {
                 out.putLong(cleared[i]);
             }
             out.finish();
-            channel.force(true);
+            FileHandle.force(channel, true);
         } catch (IOException e) {
             throw HStoreException.io("cannot write reference journal " + path, e);
         }
@@ -88,7 +88,7 @@ final class ReferenceJournal {
         }
         try (FileChannel channel = FileHandle.channel(path, StandardOpenOption.WRITE)) {
             channel.truncate(0);
-            channel.force(true);
+            FileHandle.force(channel, true);
         } catch (IOException e) {
             throw HStoreException.io("cannot clear reference journal " + path, e);
         }

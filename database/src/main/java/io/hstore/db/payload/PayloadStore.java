@@ -27,19 +27,31 @@ public final class PayloadStore implements AutoCloseable {
     private static final int OFFSET_BITS = 40;
     private static final long SEGMENT_LIMIT = 1L << 30;
 
+    @FunctionalInterface
+    interface Force {
+        void apply(FileChannel channel) throws IOException;
+    }
+
     private final Path directory;
+    private final Force force;
     private final Map<Integer, FileChannel> segments = new ConcurrentHashMap<>();
     private final ReentrantLock appendLock = new ReentrantLock();
     private final AtomicBoolean dirty = new AtomicBoolean();
     private int active;
     private long end;
+    private volatile IOException failure;
 
-    private PayloadStore(Path directory) {
+    private PayloadStore(Path directory, Force force) {
         this.directory = directory;
+        this.force = force;
     }
 
     public static PayloadStore open(Path directory) {
-        PayloadStore store = new PayloadStore(directory);
+        return open(directory, channel -> channel.force(false));
+    }
+
+    static PayloadStore open(Path directory, Force force) {
+        PayloadStore store = new PayloadStore(directory, force);
         try {
             Files.createDirectories(directory);
             try (Stream<Path> listing = Files.list(directory)) {
@@ -72,11 +84,7 @@ public final class PayloadStore implements AutoCloseable {
     private void roll() {
         FileChannel previous = segments.get(active);
         if (previous != null) {
-            try {
-                previous.force(false);
-            } catch (IOException e) {
-                throw HStoreException.io("payload sync failed", e);
-            }
+            force(previous);
         }
         active++;
         segments.put(active, channel(directory.resolve("%06x.pay".formatted(active))));
@@ -88,6 +96,7 @@ public final class PayloadStore implements AutoCloseable {
         record.putInt(bytes.length).putInt(Checksums.crc32c(bytes)).put(bytes).flip();
         appendLock.lock();
         try {
+            requireHealthy();
             if (end + record.remaining() > SEGMENT_LIMIT && end > 0) {
                 roll();
             }
@@ -176,7 +185,7 @@ public final class PayloadStore implements AutoCloseable {
             while (marker.hasRemaining()) {
                 channel.write(marker, offset + Integer.BYTES + marker.position());
             }
-            channel.force(false);
+            force(channel);
             return length;
         } catch (IOException e) {
             throw HStoreException.io("payload erase failed", e);
@@ -196,19 +205,37 @@ public final class PayloadStore implements AutoCloseable {
     }
 
     public void sync() {
+        requireHealthy();
         if (dirty.getAndSet(false)) {
-            try {
-                segments.get(active).force(false);
-            } catch (IOException e) {
-                dirty.set(true);
-                throw HStoreException.io("payload sync failed", e);
-            }
+            force(segments.get(active));
+        }
+    }
+
+    private void force(FileChannel channel) {
+        try {
+            force.apply(channel);
+        } catch (IOException e) {
+            failure = e;
+            throw HStoreException.io("payload sync failed", e);
+        }
+    }
+
+    private void requireHealthy() {
+        if (failure != null) {
+            throw HStoreException.io("the payload files stopped accepting writes after a failed sync; restart the database", failure);
         }
     }
 
     @Override
     public void close() {
-        sync();
+        try {
+            sync();
+        } finally {
+            closeSegments();
+        }
+    }
+
+    private void closeSegments() {
         segments.values().forEach(channel -> {
             try {
                 channel.close();

@@ -401,7 +401,7 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private void maintain() {
-        while (!closed) {
+        while (!closed && !wal.failed()) {
             try {
                 LockSupport.parkNanos(options.maintenanceInterval().toNanos());
                 if (Thread.interrupted()) {
@@ -469,11 +469,20 @@ public final class StorageEngine implements AutoCloseable {
         if (closed) {
             return;
         }
-        maintenance.lock();
         try {
-            timedCheckpoint();
-        } finally {
-            maintenance.unlock();
+            maintenance.lock();
+            try {
+                timedCheckpoint();
+            } finally {
+                maintenance.unlock();
+            }
+        } catch (RuntimeException | Error failure) {
+            try {
+                shutdown();
+            } catch (RuntimeException | Error secondary) {
+                failure.addSuppressed(secondary);
+            }
+            throw failure;
         }
         shutdown();
         LOG.log(System.Logger.Level.INFO, "database at {0} shut down cleanly", directory);
@@ -482,6 +491,32 @@ public final class StorageEngine implements AutoCloseable {
     public void halt() {
         if (!closed) {
             shutdown();
+        }
+    }
+
+    private void unlock() {
+        try (lockChannel) {
+            lock.release();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void closeAll(Runnable... steps) {
+        RuntimeException failure = null;
+        for (Runnable step : steps) {
+            try {
+                step.run();
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -497,16 +532,7 @@ public final class StorageEngine implements AutoCloseable {
             } catch (InterruptedException e) {
                 interrupted = true;
             }
-            feed.close();
-            wal.close();
-            pages.close();
-            cache.clear();
-            try {
-                lock.release();
-                lockChannel.close();
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closeAll(feed::close, wal::close, pages::close, cache::clear, this::unlock);
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();

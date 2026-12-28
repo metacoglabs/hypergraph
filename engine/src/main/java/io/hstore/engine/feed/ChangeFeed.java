@@ -217,7 +217,7 @@ public final class ChangeFeed implements AutoCloseable {
 
     private Segment roll() throws IOException {
         if (!segments.isEmpty()) {
-            segments.lastEntry().getValue().file.run(channel -> channel.force(false));
+            segments.lastEntry().getValue().file.run(channel -> FileHandle.force(channel, false));
         }
         Path path = directory.resolve("%016x.feed".formatted(end));
         Segment segment = new Segment(end, path, FileHandle.open(path));
@@ -235,7 +235,7 @@ public final class ChangeFeed implements AutoCloseable {
             return;
         }
         try {
-            segments.lastEntry().getValue().file.run(channel -> channel.force(false));
+            segments.lastEntry().getValue().file.run(channel -> FileHandle.force(channel, false));
         } catch (IOException e) {
             throw HStoreException.io("change feed sync failed", e);
         }
@@ -345,7 +345,7 @@ public final class ChangeFeed implements AutoCloseable {
         try {
             appended.signalAll();
             for (Segment segment : segments.values()) {
-                segment.file.run(channel -> channel.force(true));
+                segment.file.run(channel -> FileHandle.force(channel, true));
                 segment.file.close();
             }
         } catch (IOException e) {

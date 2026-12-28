@@ -79,7 +79,15 @@ public final class Checkpointer {
     }
 
     public Result checkpoint() {
-        return FileHandle.uninterrupted(this::take);
+        wal.requireHealthy();
+        try {
+            return FileHandle.uninterrupted(this::take);
+        } catch (RuntimeException | Error failure) {
+            if (FileHandle.isSyncFailure(failure)) {
+                wal.fail(failure);
+            }
+            throw failure;
+        }
     }
 
     private Result take() {

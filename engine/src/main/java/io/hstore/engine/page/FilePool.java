@@ -6,6 +6,7 @@ package io.hstore.engine.page;
 import io.hstore.engine.HStoreException;
 
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -28,6 +29,7 @@ final class FilePool {
     private final Set<Entry> unsynced = ConcurrentHashMap.newKeySet();
     private final AtomicLong forces = new AtomicLong();
     private int open;
+    private volatile IOException failure;
 
     FilePool(int capacity) {
         if (capacity < 1) {
@@ -62,6 +64,9 @@ final class FilePool {
     }
 
     void sync() {
+        if (failure != null) {
+            throw HStoreException.io("an earlier sync of the data files failed", failure);
+        }
         for (Entry entry : List.copyOf(unsynced)) {
             try {
                 entry.force();
@@ -234,7 +239,12 @@ final class FilePool {
             if (durable.get() >= target) {
                 return;
             }
-            channel.force(false);
+            try {
+                FileHandle.force(channel, false);
+            } catch (SyncFailedException e) {
+                failure = e;
+                throw e;
+            }
             forces.incrementAndGet();
             durable.accumulateAndGet(target, Math::max);
         }

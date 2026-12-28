@@ -4,6 +4,8 @@
 package io.hstore.engine.page;
 
 import java.io.IOException;
+import java.io.SyncFailedException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.MemorySegment;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
@@ -54,6 +56,31 @@ public final class FileHandle implements AutoCloseable {
 
     public static FileChannel channel(Path path, OpenOption... options) throws IOException {
         return channels.open(path, options);
+    }
+
+    public static void force(FileChannel channel, boolean metadata) throws IOException {
+        try {
+            channel.force(metadata);
+        } catch (ClosedChannelException closed) {
+            throw closed;
+        } catch (IOException failure) {
+            throw syncFailed(failure);
+        }
+    }
+
+    public static boolean isSyncFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SyncFailedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static SyncFailedException syncFailed(IOException cause) {
+        SyncFailedException failure = new SyncFailedException(cause.getMessage());
+        failure.initCause(cause);
+        return failure;
     }
 
     public static void syncDirectory(Path directory) {
@@ -114,10 +141,14 @@ public final class FileHandle implements AutoCloseable {
     }
 
     void force(MemorySegment... mappings) {
-        for (MemorySegment mapping : mappings) {
-            mapping.force();
+        try {
+            for (MemorySegment mapping : mappings) {
+                mapping.force();
+            }
+            channels.forced(path);
+        } catch (UncheckedIOException failure) {
+            throw new UncheckedIOException("cannot sync " + path, syncFailed(failure.getCause()));
         }
-        channels.forced(path);
     }
 
     private void reopen(FileChannel failed) throws IOException {
