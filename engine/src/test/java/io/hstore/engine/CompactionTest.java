@@ -11,17 +11,20 @@ import io.hstore.engine.topology.Incidence;
 import io.hstore.engine.txn.CrashPoint;
 import io.hstore.engine.txn.Snapshot;
 import io.hstore.engine.txn.Transaction;
+import io.hstore.engine.txn.WalMode;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -216,6 +219,81 @@ class CompactionTest {
             assertEquals(members, engine.read(snapshot -> snapshot.requireEdge(target).stream().toList()));
             assertEquals(expected(), members(engine, edge));
             engine.verifyReferences();
+        }
+    }
+
+    static Stream<Arguments> openLoads() {
+        return Stream.of(WalMode.values()).flatMap(mode -> Stream.of(Arguments.of(mode, false), Arguments.of(mode, true)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("openLoads")
+    void aLoadOpenDuringCompactionSurvivesACrashOnceCommitted(WalMode mode, boolean segmentsDeleted) throws Exception {
+        EngineOptions options = options().withWalMode(mode).withCompactionLiveRatio(0.95)
+                .withMaintenanceInterval(segmentsDeleted ? Duration.ofMillis(20) : Duration.ofHours(1));
+        List<Incidence> members = Stream.iterate(0L, i -> i + 7).limit(20_000).map(Incidence::of).toList();
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long target = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+        long abandoned = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+        Transaction load = engine.begin();
+        try (Transaction dropped = engine.begin()) {
+            dropped.load(abandoned, members);
+        }
+        load.load(target, members);
+        engine.checkpoint();
+        Set<Integer> before = segmentIds(engine);
+        engine.compact();
+        load.commit();
+        if (segmentsDeleted) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (segmentIds(engine).containsAll(before)) {
+                assertTrue(System.nanoTime() < deadline, "no segment was deleted");
+                Thread.sleep(10);
+            }
+        }
+        engine.halt();
+        for (int open = 0; open < 2; open++) {
+            try (StorageEngine recovered = StorageEngine.open(directory, options())) {
+                assertEquals(0, recovered.recovery().discardedCommits());
+                assertEquals(members, recovered.read(snapshot -> snapshot.requireEdge(target).stream().toList()));
+                recovered.verifyReferences();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(WalMode.class)
+    void aSegmentCreatedAfterAnotherWasDeletedKeepsItsPagesThroughACrash(WalMode mode) {
+        EngineOptions options = options().withWalMode(mode).withMaintenanceInterval(Duration.ofHours(1));
+        List<Incidence> members = Stream.iterate(0L, i -> i + 7).limit(20_000).map(Incidence::of).toList();
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long kept = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+        long target = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+        engine.write(txn -> {
+            txn.load(kept, members);
+            return null;
+        });
+        engine.checkpoint();
+        engine.begin().load(target, members);
+        engine.halt();
+
+        engine = StorageEngine.open(directory, options);
+        int highest = Collections.max(segmentIds(engine));
+        engine.compact();
+        assertFalse(segmentIds(engine).contains(highest));
+        engine.write(txn -> {
+            txn.load(target, members);
+            return null;
+        });
+        engine.halt();
+
+        for (int open = 0; open < 2; open++) {
+            try (StorageEngine recovered = StorageEngine.open(directory, options)) {
+                assertTrue(recovered.stats().segments().stream().noneMatch(segment -> segment.state() == SegmentState.RETIRED));
+                assertEquals(members, recovered.read(snapshot -> snapshot.requireEdge(kept).stream().toList()));
+                assertEquals(members, recovered.read(snapshot -> snapshot.requireEdge(target).stream().toList()));
+                recovered.verifyReferences();
+            }
         }
     }
 

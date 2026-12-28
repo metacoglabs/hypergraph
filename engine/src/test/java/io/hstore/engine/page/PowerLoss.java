@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -218,9 +219,11 @@ public final class PowerLoss implements AutoCloseable {
                 case ALL -> apply(image, op, 1);
                 case HALF_LAST -> i < last ? apply(image, op, 1) : apply(image, op, 0.5);
                 case FLIP_LAST -> {
+                    int changes = image.fresh().size();
                     Image applied = apply(image, op, 1);
-                    if (i == last && op instanceof Write(long position, byte[] bytes) && bytes.length > 0) {
-                        flip(applied.bytes(), position + bytes.length / 2);
+                    if (i == last && applied.fresh().size() > changes) {
+                        long[] range = applied.fresh().getLast();
+                        flip(applied.bytes(), range[0] + range[1] / 2);
                     }
                     yield applied;
                 }
@@ -249,11 +252,24 @@ public final class PowerLoss implements AutoCloseable {
                 }
                 int end = Math.toIntExact(position + length);
                 byte[] grown = end > image.bytes().length ? Arrays.copyOf(image.bytes(), end) : image.bytes();
+                changed(image.bytes(), position, bytes, length).ifPresent(image.fresh()::add);
                 System.arraycopy(bytes, 0, grown, Math.toIntExact(position), length);
-                image.fresh().add(new long[]{position, length});
                 yield new Image(grown, image.fresh());
             }
         };
+    }
+
+    private static Optional<long[]> changed(byte[] before, long position, byte[] written, int length) {
+        int start = Math.toIntExact(position);
+        int first = 0;
+        while (first < length && start + first < before.length && before[start + first] == written[first]) {
+            first++;
+        }
+        int end = length;
+        while (end > first && start + end <= before.length && before[start + end - 1] == written[end - 1]) {
+            end--;
+        }
+        return end > first ? Optional.of(new long[]{position + first, end - first}) : Optional.empty();
     }
 
     private static Image mixed(Tracked tracked, Tear tear, Random random) {

@@ -51,6 +51,7 @@ public final class PageStore implements AutoCloseable {
     private long[] released = new long[64];
     private int releasedCount;
     private int reuse;
+    private int lastSegment;
     private int activeSegment;
     private int nextUnit;
     private int activeUnits;
@@ -93,7 +94,10 @@ public final class PageStore implements AutoCloseable {
                 references.distrust();
             }
             Map<Integer, SegmentInfo> byId = new ConcurrentHashMap<>();
-            known.forEach(info -> byId.put(info.id(), info));
+            known.forEach(info -> {
+                byId.put(info.id(), info);
+                lastSegment = Math.max(lastSegment, info.id());
+            });
             try (Stream<Path> listing = Files.list(directory)) {
                 for (Path file : listing.filter(p -> p.getFileName().toString().endsWith(".seg")).toList()) {
                     int id = SegmentFile.idOf(file);
@@ -268,7 +272,8 @@ public final class PageStore implements AutoCloseable {
                 previous.seal();
             }
         }
-        int id = segments.isEmpty() ? 1 : segments.lastKey() + 1;
+        int id = Math.max(lastSegment, segments.isEmpty() ? 0 : segments.lastKey()) + 1;
+        lastSegment = id;
         activeUnits = unitsForNextSegment(id);
         files.put(id, SegmentFile.create(id, SegmentFile.pathFor(directory, id), pool));
         segments.put(id, new SegmentInfo(id, SegmentState.ACTIVE, 0, 0, 0));
@@ -566,7 +571,13 @@ public final class PageStore implements AutoCloseable {
         if (file != null) {
             file.delete();
         }
-        segments.remove(segment);
+        allocation.lock();
+        try {
+            lastSegment = Math.max(lastSegment, segment);
+            segments.remove(segment);
+        } finally {
+            allocation.unlock();
+        }
         live.remove(segment);
         unwritten.remove(segment);
     }
