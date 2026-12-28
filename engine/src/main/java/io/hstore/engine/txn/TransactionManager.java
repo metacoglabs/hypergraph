@@ -601,6 +601,28 @@ public final class TransactionManager {
         storage.faults().reach(CrashPoint.WAL_SYNC);
     }
 
+    public int dropHistoryBefore(long oldest) {
+        int dropped = 0;
+        Retained latest = current.get();
+        long before = Math.min(oldest, Math.min(oldestPinned().orElse(Long.MAX_VALUE), oldestFork(latest.generation())));
+        for (Iterator<Retained> generations = history.headMap(before, false).values().iterator(); generations.hasNext(); ) {
+            Retained generation = generations.next();
+            if (generation != latest && generation.drop()) {
+                generations.remove();
+                dropped++;
+            }
+        }
+        return dropped;
+    }
+
+    private long oldestFork(Generation latest) {
+        return latest.branches().values().stream()
+                .filter(branch -> branch.id() != Branch.MAIN && branch.isActive())
+                .mapToLong(Branch::baseGeneration)
+                .filter(history::containsKey)
+                .min().orElse(Long.MAX_VALUE);
+    }
+
     private void trimHistory() {
         long excess = history.size() - storage.historyLimit();
         Retained latest = current.get();

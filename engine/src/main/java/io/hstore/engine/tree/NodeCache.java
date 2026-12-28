@@ -3,8 +3,11 @@
 
 package io.hstore.engine.tree;
 
+import io.hstore.engine.page.PageId;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -38,6 +41,17 @@ public final class NodeCache {
 
     public void put(long pageId, Node node, int bytes) {
         shard(pageId).put(pageId, node, bytes);
+    }
+
+    public void forget(long[] pageNumbers) {
+        if (pageNumbers.length == 0) {
+            return;
+        }
+        long[] sorted = pageNumbers.clone();
+        Arrays.sort(sorted);
+        for (Shard shard : shards) {
+            shard.forget(sorted);
+        }
     }
 
     public void clear() {
@@ -255,6 +269,20 @@ public final class NodeCache {
             slot.previous = null;
             slot.next = null;
             bytes -= slot.bytes;
+        }
+
+        void forget(long[] sorted) {
+            admission.lock();
+            try {
+                for (Slot slot : table) {
+                    if (slot != null && slot != GONE && Arrays.binarySearch(sorted, PageId.indexOf(slot.pageId)) >= 0) {
+                        unlink(slot);
+                        remove(slot);
+                    }
+                }
+            } finally {
+                admission.unlock();
+            }
         }
 
         void clear() {

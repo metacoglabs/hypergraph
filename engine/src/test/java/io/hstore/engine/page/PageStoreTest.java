@@ -211,6 +211,30 @@ class PageStoreTest {
         }
     }
 
+    @Test
+    void aFreedNumberIsHandedOutAgainUnderAnotherIdOnlyOnceTheReleaseIsApplied() {
+        try (PageStore store = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, List.of())) {
+            Random random = new Random(3);
+            long first = store.allocate(PAGE_SIZE);
+            store.write(first, MemorySegment.ofArray(page(random, first, PAGE_SIZE)));
+            store.release(first);
+            assertNotEquals(PageId.indexOf(first), PageId.indexOf(store.allocate(PAGE_SIZE)));
+            store.journal(1);
+            long[] cleared = store.applyJournal();
+            assertArrayEquals(new long[]{PageId.indexOf(first)}, cleared);
+            assertNotEquals(PageId.indexOf(first), PageId.indexOf(store.allocate(PAGE_SIZE)));
+            store.recycle(cleared);
+            long again = store.allocate(PAGE_SIZE);
+            assertEquals(PageId.indexOf(first), PageId.indexOf(again));
+            assertNotEquals(first, again);
+            byte[] image = page(random, again, PAGE_SIZE);
+            store.write(again, MemorySegment.ofArray(image));
+            assertArrayEquals(image, bytes(store.read(again)));
+            assertThrows(HStoreException.CorruptPage.class, () -> PageHeader.verify(store.read(first), first));
+            assertNotEquals(PageId.indexOf(first), PageId.indexOf(store.allocate(PAGE_SIZE)));
+        }
+    }
+
     private static byte[] page(Random random, long pageId, int length) {
         byte[] image = new byte[length];
         random.nextBytes(image);

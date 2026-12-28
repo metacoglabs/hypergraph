@@ -6,6 +6,7 @@ package io.hstore.engine.page;
 import io.hstore.engine.HStoreException;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 
 final class PageDirectory implements AutoCloseable {
 
@@ -14,9 +15,12 @@ final class PageDirectory implements AutoCloseable {
     private static final int MAGIC = 0x52494450;
     private static final int FORMAT = 1;
     private static final int NEXT_OFFSET = 8;
+    static final int FREE_LIMIT = 1 << 20;
 
     private final MappedLongs entries;
     private long next;
+    private long[] free = new long[64];
+    private int freeCount;
 
     private PageDirectory(MappedLongs entries) {
         this.entries = entries;
@@ -40,7 +44,24 @@ final class PageDirectory implements AutoCloseable {
         entries.put(index, address);
     }
 
+    void free(long index) {
+        if (freeCount == FREE_LIMIT) {
+            return;
+        }
+        if (freeCount == free.length) {
+            free = Arrays.copyOf(free, free.length * 2);
+        }
+        free[freeCount++] = index;
+    }
+
+    void forgetFree() {
+        freeCount = 0;
+    }
+
     long allocate() {
+        if (freeCount > 0) {
+            return free[--freeCount];
+        }
         long index = next;
         if (index > PageId.MAX_INDEX) {
             throw HStoreException.limit("page numbers exhausted");

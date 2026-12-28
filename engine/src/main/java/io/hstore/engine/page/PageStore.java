@@ -49,6 +49,7 @@ public final class PageStore implements AutoCloseable {
     private ReferenceCounts references;
     private long[] released = new long[64];
     private int releasedCount;
+    private int reuse;
     private int activeSegment;
     private int nextUnit;
     private int activeUnits;
@@ -162,7 +163,7 @@ public final class PageStore implements AutoCloseable {
             addresses.put(index, address);
             adjustLive(address, 1);
             unwritten.computeIfAbsent(PageAddress.segmentOf(address), _ -> new AtomicInteger()).incrementAndGet();
-            return PageId.pack(index, 0);
+            return PageId.pack(index, reuse);
         } finally {
             allocation.unlock();
         }
@@ -392,11 +393,15 @@ public final class PageStore implements AutoCloseable {
         allocation.lock();
         try {
             live.clear();
+            addresses.forgetFree();
             long end = addresses.next();
             for (long index = 1; index < end; index++) {
                 long address = addresses.get(index);
                 long entry = references.entry(index);
                 if (address == PageAddress.NONE) {
+                    if (entry == 0) {
+                        addresses.free(index);
+                    }
                     unplaced += entry > 0 ? 1 : 0;
                 } else {
                     adjustLive(address, 1);
@@ -464,7 +469,7 @@ public final class PageStore implements AutoCloseable {
         ReferenceJournal.write(directory.resolve(ReferenceJournal.FILE), lsn, references, released, releasedCount);
     }
 
-    public void applyJournal() {
+    public long[] applyJournal() {
         references.forEachChange(references::store);
         for (int i = 0; i < releasedCount; i++) {
             addresses.put(released[i], PageAddress.NONE);
@@ -473,8 +478,27 @@ public final class PageStore implements AutoCloseable {
         addresses.force();
         ReferenceJournal.clear(directory.resolve(ReferenceJournal.FILE));
         references.discardChanges();
+        long[] cleared = Arrays.copyOf(released, releasedCount);
         releasedCount = 0;
         references.checkpointed();
+        return cleared;
+    }
+
+    public void recycle(long[] cleared) {
+        allocation.lock();
+        try {
+            reuse++;
+            for (long index : cleared) {
+                addresses.free(index);
+            }
+        } finally {
+            allocation.unlock();
+        }
+    }
+
+    public long bytesOf(long index) {
+        long address = addresses.get(index);
+        return address == PageAddress.NONE ? 0 : (long) PageAddress.unitsOf(address) * PageId.UNIT_BYTES;
     }
 
     public void settleJournal(long lsn) {

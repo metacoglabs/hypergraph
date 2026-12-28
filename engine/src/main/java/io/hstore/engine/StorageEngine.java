@@ -108,7 +108,7 @@ public final class StorageEngine implements AutoCloseable {
                 options.writeBufferBytes());
         this.transactions = new TransactionManager(storage, recovery.image().current(), recovery.image().history());
         this.checkpointer = new Checkpointer(transactions, pages, source, wal, feed, catalog, references, slots, options.faults(),
-                checkpoint.current(), recovery.image().checkpointLsn());
+                checkpoint.current(), recovery.image().checkpointLsn(), options.historyBytes());
         this.compactor = new Compactor(transactions, pages, checkpointer, options.faults());
         this.dictionary = new Dictionary(transactions);
         this.checkpointAt = storedCheckpointAt();
@@ -371,6 +371,10 @@ public final class StorageEngine implements AutoCloseable {
         try (Snapshot snapshot = transactions.snapshot(Branch.MAIN)) {
             return snapshot.get(EngineSlots.SETTINGS, EngineSlots.CHECKPOINT_WAL_BYTES).stream().mapToLong(Long::longValue).findFirst();
         }
+    }
+
+    public long historyHeldBytes() {
+        return references.waitingBytes();
     }
 
     public ReferenceCounter.Verification verifyReferences() {

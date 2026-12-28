@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -95,7 +96,7 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
             LOG.log(System.Logger.Level.INFO, "rebuilt reference counts in {0} ms", (System.nanoTime() - started) / 1_000_000);
         }
         PageStore.Scan scan = pages.scan();
-        limbo.restore(scan.dead());
+        limbo.restore(scan.dead(), pages::bytesOf);
         if (scan.unreferenced().length > 0) {
             provisional.add(new Provisional(head, scan.unreferenced()));
             LOG.log(System.Logger.Level.INFO, "{0} pages are not counted yet; the first checkpoint counts them or releases them",
@@ -146,7 +147,7 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
     }
 
     public boolean isProvisional(long pageId) {
-        return provisional.stream().anyMatch(entry -> Arrays.stream(entry.pages()).anyMatch(page -> page == pageId));
+        return provisional.stream().anyMatch(entry -> Arrays.stream(entry.pages()).anyMatch(page -> PageId.indexOf(page) == PageId.indexOf(pageId)));
     }
 
     @Override
@@ -236,6 +237,14 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
 
     public long waiting() {
         return limbo.size();
+    }
+
+    public long waitingBytes() {
+        return limbo.bytes();
+    }
+
+    public long oldestAffordable(long allowance) {
+        return broken != null || !counts.trusted() ? 0 : limbo.oldestWithin(allowance);
     }
 
     public long release(long oldestReadable) {
@@ -358,7 +367,7 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
 
     private void die(long index) {
         counts.set(index, ReferenceCounts.deadSince(accounting));
-        limbo.add(accounting, index);
+        limbo.add(accounting, index, pages.bytesOf(index));
     }
 
     private void orphaned(long[] spilled, long since) {
@@ -366,7 +375,7 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
             long index = PageId.indexOf(pageId);
             if (counts.entry(index) == 0) {
                 counts.set(index, ReferenceCounts.deadSince(since));
-                limbo.add(since, index);
+                limbo.add(since, index, pages.bytesOf(index));
             }
         }
     }
@@ -543,24 +552,31 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
     private static final class Limbo {
         private long[] generations = new long[256];
         private long[] indexes = new long[256];
+        private int[] units = new int[256];
+        private volatile long bytes;
         private int head;
         private int tail;
 
-        void add(long since, long index) {
+        void add(long since, long index, long pageBytes) {
             if (tail == generations.length) {
                 int size = tail - head;
                 boolean grow = size * 2 >= generations.length;
                 long[] movedGenerations = grow ? new long[generations.length * 2] : generations;
                 long[] movedIndexes = grow ? new long[indexes.length * 2] : indexes;
+                int[] movedUnits = grow ? new int[units.length * 2] : units;
                 System.arraycopy(generations, head, movedGenerations, 0, size);
                 System.arraycopy(indexes, head, movedIndexes, 0, size);
+                System.arraycopy(units, head, movedUnits, 0, size);
                 generations = movedGenerations;
                 indexes = movedIndexes;
+                units = movedUnits;
                 head = 0;
                 tail = size;
             }
             generations[tail] = since;
             indexes[tail] = index;
+            units[tail] = PageId.unitsFor(pageBytes);
+            bytes += pageBytes;
             tail++;
         }
 
@@ -580,7 +596,23 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
             return indexes[head];
         }
 
+        long bytes() {
+            return bytes;
+        }
+
+        long oldestWithin(long allowance) {
+            long kept = 0;
+            for (int i = tail - 1; i >= head; i--) {
+                kept += (long) units[i] * PageId.UNIT_BYTES;
+                if (kept > allowance) {
+                    return generations[i];
+                }
+            }
+            return 0;
+        }
+
         void pop() {
+            bytes -= (long) units[head] * PageId.UNIT_BYTES;
             head++;
             if (head == tail) {
                 head = 0;
@@ -588,13 +620,14 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
             }
         }
 
-        void restore(long[] pairs) {
+        void restore(long[] pairs, LongUnaryOperator sizes) {
             head = 0;
             tail = 0;
+            bytes = 0;
             int count = pairs.length / 2;
             IntStream.range(0, count).boxed()
                     .sorted(Comparator.comparingLong(i -> pairs[2 * i]))
-                    .forEach(i -> add(pairs[2 * i], pairs[2 * i + 1]));
+                    .forEach(i -> add(pairs[2 * i], pairs[2 * i + 1], sizes.applyAsLong(pairs[2 * i + 1])));
         }
     }
 }

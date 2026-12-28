@@ -32,6 +32,7 @@ enum Setting {
     CHECKPOINT_WAL_MB("checkpoint_wal_mb", "auto", "megabytes of write-ahead log that trigger a background checkpoint; auto sizes it from the store"),
     WRITE_BUFFER_MB("write_buffer_mb", "64", "megabytes of committed tree nodes kept in memory until a checkpoint writes them"),
     HISTORY_LIMIT("history_limit", "64", "committed generations retained for time travel"),
+    HISTORY_MAX_MB("history_max_mb", "auto", "megabytes of replaced pages history may keep on disk; auto is half the live data, at least 64; off removes the limit"),
     COMPACTION_LIVE_RATIO("compaction_live_ratio", "0.5", "sealed segments whose live node images fall below this ratio are compacted"),
     FEED_RETENTION_GENERATIONS("feed_retention_generations", "100000", "change-feed generations kept for HISTORY and subscribers"),
     QUERY_PAGE_BUDGET("query_page_budget", "2000000", "page visits one query may perform before it is aborted"),

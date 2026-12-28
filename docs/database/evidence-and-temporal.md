@@ -104,7 +104,8 @@ All validity intervals are half-open `[from, to)` in epoch milliseconds (`Validi
 Every commit produces a generation with a wall-clock timestamp. `AT GENERATION g` opens a snapshot of `g` on the
 session's branch; `AS OF t` resolves `TransactionManager.generationAsOf(t)` — the newest retained generation with
 `wallTime ≤ t` — and fails with `no retained generation precedes …` when `t` predates the retained window. The window
-holds the last `history_limit` generations (engine option, default 64). It is kept in memory only, so after a restart
+holds the last `history_limit` generations (engine option, default 64), or fewer once they keep more replaced pages
+on disk than `history_max_mb` allows. It is kept in memory only, so after a restart
 it starts from the last checkpointed generation and the generations recovered from the write-ahead log. Historical snapshots are read-only.
 
 ### Transitions between generations

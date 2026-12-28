@@ -146,10 +146,12 @@ A `PageId` (`page/PageId.java`) is a page's permanent number, not its location:
 └───────────────────────────────────────────────┴────────────────┘
 ```
 
-* `index` starts at 1 and goes up by one for every image allocated. `0` is reserved, so `PageId.NONE = 0` means
-  "no page".
-* `reuse` is always 0 for now. It exists so a number can be handed out again later, once nothing can reach its old
-  image, and still differ from the id the old image was written with. `PageId.toString()` prints `#index`, or
+* `index` starts at 1. An allocation takes a free number if there is one, and otherwise the next new one. `0` is
+  reserved, so `PageId.NONE = 0` means "no page".
+* `reuse` counts the checkpoints applied since the database was opened, modulo 2¹⁶, at the time of the allocation.
+  A number that is handed out again therefore almost always gets a different id from the one its old image was
+  written with, and a stale reference fails the page identity check instead of reading the new image. Correctness
+  doesn't depend on it: a number is only freed once nothing can reach its old image. `PageId.toString()` prints `#index`, or
   `#index.reuse` when `reuse` isn't 0.
 
 Where an image is stored is a `PageAddress` (`page/PageAddress.java`):
@@ -172,6 +174,13 @@ The **page directory** (`page/PageDirectory.java`) maps numbers to addresses. It
 then one little-endian `i64` address per index, entry `i` at byte `64 + 8 × i`. An entry of 0 means the number has
 no image. The file is memory-mapped in 8 MiB chunks, and a new chunk is mapped when the file grows into it, so a
 lookup is a load from the OS page cache and the directory takes no Java heap. A million pages need 8 MB of it.
+
+A number becomes free when a checkpoint releases its page and has applied the journal that clears its entry
+([maintenance.md](maintenance.md#releasing-pages)). Not earlier: until then a crash could still bring back a catalog
+that uses it. The node cache drops the old node first. Free numbers are kept in memory, at most 1,048,576 of them,
+and an open finds them again in the same pass that adds up live bytes: every number with no address and a count of
+zero. So the directory and `pages.ref` grow with the largest number of pages in use at once, not with every page
+ever written.
 
 Trees, nested references, `NodeCache` and `Ref` use numbers and never see an address. Only `PageStore` resolves
 them, and the WAL logs the address of each page a commit or a spill writes next to its number so that recovery
@@ -382,7 +391,7 @@ The cache stores **decoded, frozen** `Node` objects, not bytes. A hit therefore 
 * a byte budget of `max(64 KiB, node_cache_mb / 16)` and a circular, doubly linked ring of slots with a CLOCK hand. Each slot weighs `Node.heapBytes()`, an estimate of the decoded node's heap size: 144 bytes for the node and its summary, its key and value or child arrays, then 96 bytes plus the encoded value per leaf entry, or 128 bytes per child reference in a branch. A leaf whose values are implied by its keys or member ids counts only its `long` arrays, and a catalog leaf adds the estimate of every inline tree it holds. A packed leaf starts at its image size plus its key and offset arrays. Each value it decodes adds 96 bytes plus the encoded value and any inline tree in it, and charges that to the leaf's slot (`Node.chargeTo`), which evicts under the shard lock until the shard is back within budget. A charge for a slot that was evicted, replaced or cleared is dropped. Those constants come from measuring retained heap against cache contents at two dataset sizes;
 * a `ReentrantLock` taken only for admission.
 
-**Reads are lock-free.** `get` probes the table, reading each slot with acquire ordering, plus setting `referenced = true` if it was clear. Writers change the table only under the shard lock, publishing each slot with release ordering, and a rebuild publishes the new array through a volatile field. A reader still probing the old array can find a node that was just evicted; that is harmless, because a page number's contents never change. The check avoids a redundant volatile write on hot entries.
+**Reads are lock-free.** `get` probes the table, reading each slot with acquire ordering, plus setting `referenced = true` if it was clear. Writers change the table only under the shard lock, publishing each slot with release ordering, and a rebuild publishes the new array through a volatile field. A reader still probing the old array can find a node that was just evicted; that is harmless, because the contents of a page id never change while anyone can reach it. When a checkpoint frees page numbers, `NodeCache.forget` removes their nodes before the numbers can be used again. The check avoids a redundant volatile write on hot entries.
 
 **Admission (`put`) uses CLOCK second-chance eviction under the shard lock:**
 
