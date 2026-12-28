@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -291,7 +292,7 @@ class InlineMembersTest {
 
     @Test
     void compactionCarriesInlineEdgesAlong() {
-        EngineOptions options = options().withHistoryLimit(2);
+        EngineOptions options = options().withHistoryLimit(2).withMaintenanceInterval(Duration.ofHours(1));
         Map<Long, TreeSet<Long>> model = new HashMap<>();
         try (StorageEngine engine = StorageEngine.open(directory, options)) {
             for (int i = 0; i < 30; i++) {

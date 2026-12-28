@@ -3,6 +3,7 @@
 
 package io.hstore.engine.maintenance;
 
+import io.hstore.engine.HistoryAllowance;
 import io.hstore.engine.catalog.Branch;
 import io.hstore.engine.catalog.CatalogImage;
 import io.hstore.engine.catalog.CatalogStore;
@@ -28,6 +29,8 @@ import java.util.stream.LongStream;
 
 public final class Checkpointer {
 
+    private static final System.Logger LOG = System.getLogger("hstore.checkpoint");
+
     public record Result(long generation, long lsn, int walSegments) {
     }
 
@@ -40,6 +43,7 @@ public final class Checkpointer {
     private final ReferenceCounter references;
     private final SlotRegistry slots;
     private final CrashPoint.Injector faults;
+    private final long historyBytes;
     private volatile long lastLsn;
     private volatile long completed;
     private long unapplied = -1;
@@ -47,7 +51,7 @@ public final class Checkpointer {
 
     public Checkpointer(TransactionManager transactions, PageStore pages, PagedNodeSource source, WriteAheadLog wal, ChangeFeed feed,
                         CatalogStore catalog, ReferenceCounter references, SlotRegistry slots, CrashPoint.Injector faults,
-                        Generation checkpointed, long recoveredLsn) {
+                        Generation checkpointed, long recoveredLsn, long historyBytes) {
         this.transactions = transactions;
         this.pages = pages;
         this.source = source;
@@ -59,6 +63,7 @@ public final class Checkpointer {
         this.faults = faults;
         this.materialized = checkpointed;
         this.lastLsn = recoveredLsn;
+        this.historyBytes = historyBytes;
     }
 
     public long walSinceCheckpoint() {
@@ -94,7 +99,9 @@ public final class Checkpointer {
         try {
             Result result = publish(target, stored, epoch);
             faults.reach(CrashPoint.CHECKPOINT_JOURNAL);
-            pages.applyJournal();
+            long[] cleared = pages.applyJournal();
+            source.cache().forget(cleared);
+            pages.recycle(cleared);
             unapplied = -1;
             lastLsn = result.lsn();
             completed++;
@@ -125,14 +132,26 @@ public final class Checkpointer {
         return new Generation(target.id(), target.wallTime(), target.txnId(), target.nextAtom(), target.nextTxn(), branches);
     }
 
+    private void shortenHistory() {
+        long stored = pages.liveBytes().values().stream().mapToLong(Long::longValue).sum();
+        long allowance = HistoryAllowance.resolve(historyBytes, stored - references.waitingBytes());
+        long oldest = references.oldestAffordable(allowance);
+        int dropped = transactions.dropHistoryBefore(oldest);
+        if (dropped > 0) {
+            LOG.log(System.Logger.Level.INFO, "history held more than {0} bytes of replaced pages; dropped {1} generations before {2}",
+                    Long.toString(allowance), dropped, Long.toString(oldest));
+        }
+    }
+
     private Result publish(Generation target, Generation stored, Epoch epoch) {
         if (unapplied >= 0) {
             pages.settleJournal(unapplied);
             unapplied = -1;
         }
-        long lsn = target.id() == materialized.id() ? lastLsn : transactions.commitEnd(target.id());
+        long lsn = transactions.commitEnd(target.id());
         references.checkpointed(materialized, stored);
         materialized = stored;
+        shortenHistory();
         references.release(transactions.oldestReadable());
         pages.checkpoint();
         pages.journal(lsn);

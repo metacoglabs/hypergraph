@@ -126,6 +126,20 @@ final class ServerConfig {
         return megabytes(Setting.CHECKPOINT_WAL_MB);
     }
 
+    private long historyBytes() {
+        String value = string(Setting.HISTORY_MAX_MB);
+        if (value.equalsIgnoreCase("auto")) {
+            return EngineOptions.AUTOMATIC_HISTORY;
+        }
+        if (value.equalsIgnoreCase("off")) {
+            return EngineOptions.UNLIMITED_HISTORY;
+        }
+        if (!value.matches("-?[0-9]+")) {
+            throw new IllegalArgumentException("history_max_mb must be auto, off or a number of megabytes, not " + value);
+        }
+        return megabytes(Setting.HISTORY_MAX_MB);
+    }
+
     boolean flag(Setting setting) {
         return switch (values.get(setting).toLowerCase()) {
             case "on", "true", "yes", "1" -> true;
@@ -148,6 +162,7 @@ final class ServerConfig {
                 .withCheckpointWalBytes(checkpointWalBytes())
                 .withWriteBufferBytes(megabytes(Setting.WRITE_BUFFER_MB))
                 .withHistoryLimit(integer(Setting.HISTORY_LIMIT))
+                .withHistoryBytes(historyBytes())
                 .withCompactionLiveRatio(Double.parseDouble(string(Setting.COMPACTION_LIVE_RATIO)))
                 .withFeedRetention(number(Setting.FEED_RETENTION_GENERATIONS));
     }

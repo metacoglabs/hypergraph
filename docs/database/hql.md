@@ -953,7 +953,7 @@ Session semantics (`Session`):
 - `AT GENERATION g s` and `AS OF t s` run the single statement `s` against a retained historical generation
   (`Database.readAt`); writes inside are rejected (`historical generations are read-only`). `AS OF` resolves the
   newest retained generation whose wall time is at or before `t`; the number of retained generations is the
-  engine `history_limit`.
+  engine `history_limit` and `history_max_mb`.
 - `MERGE BRANCH s` defaults the target to the branch's parent; merging a branch marks it merged and it disappears
   from `SHOW BRANCHES`. `DIFF` lists topology changes only (`created`, `deleted`, `added`, `removed`, `updated`
   members), not property changes.

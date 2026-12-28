@@ -3,6 +3,8 @@
 
 package io.hstore.engine.tree;
 
+import io.hstore.engine.page.PageId;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -155,5 +157,26 @@ class NodeCacheTest {
         assertEquals(0, wrong.get());
         assertTrue(found.get() > 0);
         assertTrue(cache.residentBytes() <= 256 * 1024);
+    }
+
+    @Test
+    void forgottenPageNumbersLeaveTheCacheWhateverTheirReuseCount() {
+        NodeCache cache = new NodeCache(1L << 30, PAGE);
+        for (long number = 1; number <= 10_000; number++) {
+            long pageId = PageId.pack(number, (int) (number % 5));
+            cache.put(pageId, node(pageId), 128);
+        }
+        long before = cache.residentBytes();
+        cache.forget(LongStream.rangeClosed(1, 10_000).filter(number -> number % 3 == 0).map(number -> 10_001 - number).toArray());
+        for (long number = 1; number <= 10_000; number++) {
+            long pageId = PageId.pack(number, (int) (number % 5));
+            Node found = cache.get(pageId);
+            if ((10_001 - number) % 3 == 0) {
+                assertNull(found);
+            } else {
+                assertEquals(pageId, ((Leaf) found).firstKey());
+            }
+        }
+        assertEquals(before - 3_333 * 128, cache.residentBytes());
     }
 }

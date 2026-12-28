@@ -225,6 +225,19 @@ class ServerTest {
     }
 
     @Test
+    void historyMaxMbIsAutomaticUnlessGivenOrTurnedOff() {
+        assertEquals(EngineOptions.AUTOMATIC_HISTORY, ServerConfig.load(Optional.empty(), Map.of(), Map.of()).engineOptions().historyBytes());
+        assertEquals(EngineOptions.UNLIMITED_HISTORY,
+                ServerConfig.load(Optional.empty(), Map.of("HSTORE_HISTORY_MAX_MB", "OFF"), Map.of()).engineOptions().historyBytes());
+        assertEquals(128L << 20, ServerConfig.load(Optional.empty(), Map.of("HSTORE_HISTORY_MAX_MB", "128"), Map.of()).engineOptions().historyBytes());
+        for (String invalid : List.of("0", "-1", "lots")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> ServerConfig.load(Optional.empty(), Map.of("HSTORE_HISTORY_MAX_MB", invalid), Map.of()).engineOptions());
+            assertTrue(failure.getMessage().contains("history_max_mb"), failure.getMessage());
+        }
+    }
+
+    @Test
     void checkpointWalMbIsAutomaticUnlessGivenInMegabytes() {
         assertEquals(EngineOptions.AUTOMATIC_CHECKPOINTS, ServerConfig.load(Optional.empty(), Map.of(), Map.of()).engineOptions().checkpointWalBytes());
         assertEquals(EngineOptions.AUTOMATIC_CHECKPOINTS,

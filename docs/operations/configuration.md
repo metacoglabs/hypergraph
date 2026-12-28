@@ -98,7 +98,8 @@ max_connections          = 200
 | `max_open_segment_files` | `HSTORE_MAX_OPEN_SEGMENT_FILES` | `256` | Segment files kept open at once. A segment file is opened when a page in it is written or read without its memory map, and once the limit is reached the least recently used file that no thread is using is closed to make room, after its unsynced writes are forced to disk. Must be between 1 and 2,147,483,647. |
 | `checkpoint_wal_mb` | `HSTORE_CHECKPOINT_WAL_MB` | `auto` | WAL volume, or volume of pages written, since the last checkpoint that triggers a background checkpoint. `auto` sizes it from the store: a quarter of the live bytes in the data segments, at least 2 MiB and at most 256 MiB. A number is megabytes, between 1 and 16,777,216. A threshold stored with `CHECKPOINT AT` overrides this setting. |
 | `write_buffer_mb` | `HSTORE_WRITE_BUFFER_MB` | `64` | Megabytes of Java heap held by committed tree nodes that no checkpoint has written yet. A background checkpoint starts once more than half of it is in use; a commit that finds it full waits for a checkpoint, for at most 30 seconds. Must be between 1 and 16,777,216. |
-| `history_limit` | `HSTORE_HISTORY_LIMIT` | `64` | Committed generations kept addressable for `AT GENERATION`, `AS OF`, `HISTORY` and the Studio time slider. History is kept in memory only: after a restart it holds the checkpointed generation and the generations replayed from the WAL after it. |
+| `history_limit` | `HSTORE_HISTORY_LIMIT` | `64` | Committed generations kept addressable for `AT GENERATION`, `AS OF`, `HISTORY` and the Studio time slider. History is kept in memory only: after a restart it holds the checkpointed generation and the generations replayed from the WAL after it. `history_max_mb` can shorten it. |
+| `history_max_mb` | `HSTORE_HISTORY_MAX_MB` | `auto` | Disk that replaced pages may take up while only history still needs them. `auto` is half the live data, and at least 64 MiB. A number sets it in megabytes; `off` removes the limit. |
 | `compaction_live_ratio` | `HSTORE_COMPACTION_LIVE_RATIO` | `0.5` | Sealed segments whose live bytes fall below this fraction of their allocated bytes are emptied by compaction, which moves their live pages to the active segment: one segment (the emptiest) per background pass whenever one is below the ratio, or all of them with `COMPACT`. Pages count as free once nothing refers to them and no retained generation or open reader can reach them; a checkpoint releases them. Time-travel history is preserved. Emptied segments are deleted after the next checkpoint, once no reader that started before the move is still open. Must satisfy 0 < r < 1; other values fail at startup. |
 | `feed_retention_generations` | `HSTORE_FEED_RETENTION_GENERATIONS` | `100000` | Committed generations kept in the [change feed](../storage/change-feed.md) for `HISTORY`, `DIFF` and subscribers. After every checkpoint, whole feed segments that lie entirely below `current − N` are deleted. *Holds* lower that floor: the semantic index's last persisted generation and the generation of each continuous materialised view. Feed segments roll at the WAL segment size (`EngineOptions.walSegmentBytes`, 64 MiB). Must be ≥ 1. |
 
@@ -187,6 +188,14 @@ The threshold in use is decided in this order:
 
 `STATS` and the Studio dashboard show the value in use and which of the three set it. Changing it with
 `CHECKPOINT AT` takes effect on the next maintenance pass, without a restart.
+
+**`history_max_mb`.** Retained generations keep the pages they were made of, so a large delete or rewrite can leave
+several times the live data on disk until those generations age out. After each checkpoint HStore adds up the pages
+that only history still needs, and if they pass this limit it drops the oldest generations until they fit. Small
+commits replace little and keep all `history_limit` generations. After a very large one, `AT GENERATION` and `AS OF`
+reach back fewer generations, and the log says how many were dropped. The generation a reader or a running
+transaction is using, the one an open branch forked from, and everything after them are kept, so the limit can be
+exceeded until the reader finishes, the branch is merged or dropped, or `history_limit` ages them out.
 
 **`write_buffer_mb`.** Commits keep their new tree nodes on the heap until a checkpoint writes them, and this
 setting bounds that heap. A key that many commits change is written once per checkpoint, so a larger buffer means

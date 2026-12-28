@@ -9,9 +9,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class Retained {
 
+    private static final int DROPPED = Integer.MIN_VALUE / 2;
+
     private final AtomicInteger readers = new AtomicInteger();
     private volatile Generation generation;
-    private volatile boolean dropped;
 
     Retained(Generation generation) {
         this.generation = generation;
@@ -26,8 +27,7 @@ final class Retained {
     }
 
     boolean pin() {
-        readers.incrementAndGet();
-        if (!dropped) {
+        if (readers.incrementAndGet() > 0) {
             return true;
         }
         readers.decrementAndGet();
@@ -43,14 +43,6 @@ final class Retained {
     }
 
     boolean drop() {
-        if (pinned()) {
-            return false;
-        }
-        dropped = true;
-        if (pinned()) {
-            dropped = false;
-            return false;
-        }
-        return true;
+        return readers.compareAndSet(0, DROPPED);
     }
 }

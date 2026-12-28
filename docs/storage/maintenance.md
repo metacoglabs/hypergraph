@@ -41,13 +41,13 @@ An ordinary commit doesn't write tree pages. It logs the keys it changed ([wal-a
 2. `pages.checkpoint()` fsyncs every dirty segment file and forces the page directory. A failure up to here hands the pages written so far to the reference counter, which marks them dead.
 3. It pauses the reference counter (`ReferenceCounter.pause`) and applies the previous checkpoint's journal if that was never done.
 4. It takes `lsn`, the WAL position just after `g`'s `Commit` record (`TransactionManager.commitEnd`). Commits published after `g` stay above it.
-5. It counts references from the previously checkpointed generation to the one it just wrote (see [Reference counts](#reference-counts)) and releases the pages that died before the oldest generation anyone can still read (see [Releasing pages](#releasing-pages)).
+5. It counts references from the previously checkpointed generation to the one it just wrote (see [Reference counts](#reference-counts)), shortens history if it holds too many bytes (see [History retention and pins](#history-retention-and-pins)), and releases the pages that died before the oldest generation anyone can still read (see [Releasing pages](#releasing-pages)).
 6. `pages.checkpoint()` again, then `pages.journal(lsn)` writes every count changed since the last checkpoint, and every directory entry released, to `pages.ref.journal`, and fsyncs it.
 7. `feed.sync()` fsyncs the active feed segment.
 8. `catalog.publish(new CatalogImage(g, List.of(), pages.segments(), lsn, feed.size()))` writes the image durably and atomically ([catalog-and-generations.md](catalog-and-generations.md#catalog-images-checkpoints)). The image holds the written `g` and every segment's `(id, state, pages, units, retiredAt)`. Retained history is not written.
 9. `TransactionManager.checkpointed` publishes the epoch. Then, under the commit lock and with the group committer drained, it swaps the written pages into the head generation (`Materializer.rebound`), so later commits build on stored references instead of in-memory nodes. It recounts the write buffer and wakes commits that were waiting for it.
 10. It appends a `WalRecord.Checkpoint(0, g, lsn)`, calls `wal.sync()`, and `wal.truncateBefore(lsn)` deletes WAL segment files that end before the checkpoint LSN. The catalog image now covers them.
-11. `pages.applyJournal()` writes the journaled counts into `pages.ref` and clears the released directory entries, forces both files, and empties the journal. It remembers `lastLsn = lsn` and resumes the counter.
+11. `pages.applyJournal()` writes the journaled counts into `pages.ref` and clears the released directory entries, forces both files, and empties the journal. The page numbers it cleared leave the node cache and can be allocated again. It remembers `lastLsn = lsn` and resumes the counter.
 
 If a step after the catalog is published fails and the engine keeps running, the journal on disk still belongs to the published catalog. The next checkpoint applies that journal before it writes its own, so the file never falls more than one checkpoint behind the catalog. If publishing the catalog itself fails, it isn't known whether the new catalog reached the disk, so `pages.ref` is marked for rebuilding and the next open recounts. The full ordering, and what a crash at each step leaves behind, is in [wal-and-recovery.md](../transactions/wal-and-recovery.md#9-checkpoints).
 
@@ -275,6 +275,15 @@ History is kept in memory only. The catalog image no longer stores it, so after 
 
 History and pins are also what hold dead pages back. A page waits until every generation older than the one it died in has been trimmed and unpinned, so a long-running snapshot delays the release of everything that died after it began, and a larger `history_limit` keeps more dead pages on disk.
 
+`history_max_mb` bounds that space. The reference counter knows the size of every page that is waiting and the
+generation it died in. After counting, the checkpoint walks those pages from the most recently dead backwards until
+they add up to more than the limit; every generation before that point is dropped
+(`TransactionManager.dropHistoryBefore`), and the same checkpoint then releases what only they could reach. It never
+goes past the oldest pinned generation, since dropping newer ones would free nothing, nor past the fork generation of
+an open branch while it is still in history, since `MERGE BRANCH` needs it. With `auto` the limit is half the live bytes and at least 64 MiB (`HistoryAllowance`). The
+first checkpoint after the pin or the branch is gone drops the rest. Compaction
+then gives the space back to the file system as usual.
+
 ## The change feed on open
 
 `ChangeFeed.open` validates the feed segments frame by frame and truncates the file at the first incomplete or corrupt frame ([catalog-and-generations.md](catalog-and-generations.md#file-format)). Frame headers and bodies are read with loops that continue until the requested bytes have arrived or end of file is reached. A short read in the middle of the file is therefore never mistaken for a torn tail. Recovery then rewrites any missing frames from the WAL's `Feed` records and truncates frames past the recovered generation. After each checkpoint, `feed.retain(current − feedRetention)` deletes whole segments that are no longer needed; see [change-feed.md](change-feed.md).
@@ -335,6 +344,7 @@ A failure names the page, for example `HStoreException.corrupt(pageId, "checksum
 | `checkpoint_wal_mb` | auto | WAL or page volume since the last checkpoint that triggers a background checkpoint. `auto` is a quarter of the live data, between 2 MiB and 256 MiB; `CHECKPOINT AT` overrides it |
 | `write_buffer_mb` | 64 | Heap held by nodes no checkpoint has written yet. A background checkpoint starts above half of it; commits wait while it is over the limit |
 | `history_limit` | 64 | Generations kept for time travel (more while pinned) |
+| `history_max_mb` | auto | Bytes of replaced pages history may keep on disk before it is shortened. `auto` is half the live data, at least 64 MiB; `off` removes the limit |
 | `compaction_live_ratio` | 0.5 | A sealed segment is compacted when fewer than this fraction of its images are live |
 | `page_size` | 16384 | Maximum node image size; fixed at `init` |
 

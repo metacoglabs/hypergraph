@@ -100,6 +100,7 @@ Every `Snapshot` and `Transaction` pins its generation by incrementing the reade
 Published generations are kept in `TransactionManager.history` (a `ConcurrentSkipListMap` by id, each value a `Retained` holding the generation and its reader count).
 
 * `trimHistory` runs on every publication. While there are more than `historyLimit` entries (`history_limit`, default 64), it drops the oldest generations that are neither pinned nor current, skipping over pinned ones rather than stopping at them. A long-running snapshot therefore keeps only its own generation alive beyond the limit; older unpinned generations are still trimmed.
+* `dropHistoryBefore` runs at each checkpoint and drops unpinned generations early when history keeps too many replaced pages on disk ([maintenance.md](maintenance.md#history-retention-and-pins)).
 * `snapshotAt(generation, branch)` pins the generation and opens a snapshot over its root vector. A generation that has been trimmed fails with `generation N is no longer retained`.
 * `generationAsOf(wallTime)` returns the newest retained generation with `wallTime <= t`.
 
