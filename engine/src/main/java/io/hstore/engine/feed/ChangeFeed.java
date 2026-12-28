@@ -12,10 +12,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -100,7 +98,7 @@ public final class ChangeFeed implements AutoCloseable {
     public static ChangeFeed open(Path directory, FeedCodec codec, long segmentBytes) {
         ChangeFeed feed = new ChangeFeed(directory, codec, segmentBytes);
         try {
-            Files.createDirectories(directory);
+            FileHandle.createDirectories(directory);
             feed.restore();
             return feed;
         } catch (IOException e) {
@@ -129,6 +127,8 @@ public final class ChangeFeed implements AutoCloseable {
             position = frame.next();
         }
         cutAt(position);
+        Segment active = segments.lastEntry().getValue();
+        active.file.rewrite(end - active.start);
     }
 
     private void remember(long generation, long position) {
@@ -217,16 +217,12 @@ public final class ChangeFeed implements AutoCloseable {
 
     private Segment roll() throws IOException {
         if (!segments.isEmpty()) {
-            segments.lastEntry().getValue().file.run(channel -> FileHandle.force(channel, false));
+            segments.lastEntry().getValue().file.sync(false);
         }
         Path path = directory.resolve("%016x.feed".formatted(end));
         Segment segment = new Segment(end, path, FileHandle.open(path));
         segments.put(end, segment);
-        try (FileChannel listing = FileHandle.channel(directory, StandardOpenOption.READ)) {
-            listing.force(true);
-        } catch (IOException unsupported) {
-            LOG.log(System.Logger.Level.DEBUG, "directory sync is not supported for " + directory, unsupported);
-        }
+        FileHandle.syncDirectory(directory);
         return segment;
     }
 
@@ -235,7 +231,7 @@ public final class ChangeFeed implements AutoCloseable {
             return;
         }
         try {
-            segments.lastEntry().getValue().file.run(channel -> FileHandle.force(channel, false));
+            segments.lastEntry().getValue().file.sync(false);
         } catch (IOException e) {
             throw HStoreException.io("change feed sync failed", e);
         }
@@ -344,12 +340,17 @@ public final class ChangeFeed implements AutoCloseable {
         lock.lock();
         try {
             appended.signalAll();
+            IOException failure = null;
             for (Segment segment : segments.values()) {
-                segment.file.run(channel -> FileHandle.force(channel, true));
-                segment.file.close();
+                try (FileHandle file = segment.file) {
+                    file.sync(true);
+                } catch (IOException e) {
+                    failure = e;
+                }
             }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            if (failure != null) {
+                throw new UncheckedIOException(failure);
+            }
         } finally {
             lock.unlock();
         }

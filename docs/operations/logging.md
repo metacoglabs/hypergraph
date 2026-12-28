@@ -58,6 +58,7 @@ clean. `init` uses the configured level.
 | `recovery` | `hstore.recovery` | crash recovery (`Recovery`) |
 | `references` | `hstore.references` | page reference counts (`ReferenceCounter`) |
 | `txn` | `hstore.txn` | branch lifecycle and the write buffer (`TransactionManager`) |
+| `storage` | `hstore.storage` | files shared by the log, pages and feed (`FileHandle`) |
 | `commit` | `hstore.commit` | group-commit pipeline (`GroupCommitter`) |
 | `feed` | `hstore.feed` | change-feed retention and subscribers (`ChangeFeed`) |
 | `wal` | `hstore.wal` | write-ahead log (`WriteAheadLog`; DEBUG only) |
@@ -111,7 +112,7 @@ This is every message the server emits. Placeholders are in `{braces}`.
 | ERROR | wal | `the write-ahead log is closed to writes until the database is restarted` (with DETAIL). A sync failed, so the disk may have lost data that was reported written. Reads continue. Check the disk, then restart ([what happens](../transactions/wal-and-recovery.md#when-the-disk-fails)). |
 | LOG | feed | `change feed released {bytes} bytes; generations after {g} are retained`: retention after a checkpoint deleted whole feed segments (`feed_retention_generations`, lowered by holds). |
 | WARNING | feed | `change feed subscriber stopped at generation {g}` (with DETAIL) |
-| DEBUG | feed, wal | `directory sync is not supported for {dir}`: the file system rejected an `fsync` of a directory after a segment was created or deleted. |
+| DEBUG | storage | `directory sync is not supported for {dir}`: the file system rejected an `fsync` of a directory after a segment was created or deleted. |
 | WARNING | views | `continuous view refresh failed` (with DETAIL) |
 
 ### Startup failures

@@ -426,7 +426,7 @@ public final class PowerLoss implements AutoCloseable {
         }
     }
 
-    private static Path key(Path path) {
+    public static Path key(Path path) {
         return path.toAbsolutePath().normalize();
     }
 

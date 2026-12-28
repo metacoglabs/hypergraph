@@ -35,7 +35,7 @@ Every checkpoint is logged, and then the checkpoint listeners run. The database 
 
 An ordinary commit doesn't write tree pages. It logs the keys it changed ([wal-and-recovery.md](../transactions/wal-and-recovery.md#the-changes-payload)) and publishes a generation whose roots point at in-memory nodes. The checkpoint is what writes those nodes to pages, once for all the commits since the previous checkpoint. Only a tree that changed in more than 4,096 places in one commit, such as one a bulk load built, is written by the commit itself.
 
-`Checkpointer.checkpoint()` (`maintenance/Checkpointer.java`) works on `g`, the published current generation when it starts. Commits keep running during the whole checkpoint except one short step (step 9).
+`Checkpointer.checkpoint()` (`maintenance/Checkpointer.java`) works on `g`, the newest published generation whose feed event has been appended when it starts. Commits keep running during the whole checkpoint except one short step (step 9).
 
 1. It walks every branch's roots in `g` with a `Materializer` and writes each pending node: allocate, `pages.write`, admit the frozen node to the node cache. Each in-memory node is stamped with its stored reference and the checkpoint's `Epoch`. A node stamped by the last published epoch already has a page and is not written again ([persistent-tree.md](persistent-tree.md#materialization)).
 2. `pages.checkpoint()` fsyncs every dirty segment file and forces the page directory. A failure up to here hands the pages written so far to the reference counter, which marks them dead.

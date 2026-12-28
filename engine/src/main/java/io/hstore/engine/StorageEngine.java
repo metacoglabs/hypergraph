@@ -95,9 +95,11 @@ public final class StorageEngine implements AutoCloseable {
         this.pages = PageStore.open(directory.resolve("data").resolve("segments"), options.pageSize(), options.pagesPerSegment(),
                 options.maxOpenSegmentFiles(), checkpoint.segments(), checkpoint.checkpointLsn());
         this.wal = WriteAheadLog.open(directory.resolve("wal").resolve("segments"), options.walSegmentBytes(), options.faults());
+        pages.onSyncFailure(wal::fail);
         this.slots = new SlotRegistry(options.slots());
         FeedCodec codec = new FeedCodec(slots);
         this.feed = ChangeFeed.open(directory.resolve("feed"), codec, options.walSegmentBytes());
+        syncRoot();
         this.cache = new NodeCache(options.nodeCacheBytes(), options.pageSize());
         PagedNodeSource source = new PagedNodeSource(pages, cache);
         this.recovery = Recovery.recover(checkpoint, wal, pages, feed, slots, source);
@@ -125,7 +127,9 @@ public final class StorageEngine implements AutoCloseable {
 
     public static StorageEngine open(Path directory, EngineOptions options) {
         try {
-            Files.createDirectories(directory);
+            if (!Files.exists(directory)) {
+                FileHandle.createDirectories(directory);
+            }
             verifyFormat(directory, options);
             FileChannel channel = FileChannel.open(directory.resolve("LOCK"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             FileLock lock = channel.tryLock();
@@ -168,11 +172,19 @@ public final class StorageEngine implements AutoCloseable {
         Path temporary = directory.resolve("FORMAT.tmp");
         try (FileChannel channel = FileHandle.channel(temporary, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING)) {
-            channel.write(ByteBuffer.wrap(bytes.toByteArray()));
-            channel.force(true);
+            FileHandle.write(channel, ByteBuffer.wrap(bytes.toByteArray()));
         }
+        FileHandle.sync(temporary, true);
         Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
         FileHandle.syncDirectory(directory);
+    }
+
+    private void syncRoot() {
+        try {
+            FileHandle.syncDirectory(directory);
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot sync " + directory, e);
+        }
     }
 
     public Path directory() {
@@ -503,11 +515,11 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private static void closeAll(Runnable... steps) {
-        RuntimeException failure = null;
+        Throwable failure = null;
         for (Runnable step : steps) {
             try {
                 step.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 if (failure == null) {
                     failure = e;
                 } else {
@@ -515,8 +527,11 @@ public final class StorageEngine implements AutoCloseable {
                 }
             }
         }
-        if (failure != null) {
-            throw failure;
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException exception) {
+            throw exception;
         }
     }
 

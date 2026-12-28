@@ -20,6 +20,7 @@ final class MappedLongs implements AutoCloseable {
 
     static final long HEADER = 64;
 
+    private static final int OS_PAGE = 4096;
     private static final int CHUNK_SHIFT = 23;
     private static final long CHUNK_BYTES = 1L << CHUNK_SHIFT;
     private static final ValueLayout.OfInt INT = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -89,6 +90,19 @@ final class MappedLongs implements AutoCloseable {
 
     void force() {
         file.force(chunks);
+    }
+
+    void rewrite(long entries) {
+        long bytes = HEADER + entries * Long.BYTES;
+        for (long position = 0; position < bytes; position += OS_PAGE) {
+            int chunk = (int) (position >>> CHUNK_SHIFT);
+            if (chunk >= chunks.length) {
+                break;
+            }
+            long offset = position & (CHUNK_BYTES - 1);
+            ENTRY.setRelease(chunks[chunk], offset, (long) ENTRY.getAcquire(chunks[chunk], offset));
+        }
+        force();
     }
 
     private synchronized void mapThrough(int last) {

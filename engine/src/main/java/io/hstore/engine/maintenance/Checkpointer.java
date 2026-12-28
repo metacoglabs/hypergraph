@@ -91,7 +91,7 @@ public final class Checkpointer {
     }
 
     private Result take() {
-        Generation target = transactions.current();
+        Generation target = transactions.complete();
         Epoch epoch = new Epoch();
         LongStream.Builder written = LongStream.builder();
         Generation stored;

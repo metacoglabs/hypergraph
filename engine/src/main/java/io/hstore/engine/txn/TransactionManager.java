@@ -78,6 +78,7 @@ public final class TransactionManager {
     private final Storage storage;
     private final List<Derivation> derivations;
     private final AtomicReference<Retained> current;
+    private volatile Generation complete;
     private final AtomicReference<Generation> head;
     private final GroupCommitter committer;
     private final ConcurrentSkipListMap<Long, Retained> history = new ConcurrentSkipListMap<>();
@@ -110,6 +111,7 @@ public final class TransactionManager {
         this.txns = new AtomicLong(recovered.nextTxn());
         retained.forEach(this::retain);
         this.current = new AtomicReference<>(retain(recovered));
+        this.complete = recovered;
         commitEnds.put(recovered.id(), storage.wal().end());
     }
 
@@ -123,6 +125,10 @@ public final class TransactionManager {
 
     public Generation current() {
         return current.get().generation();
+    }
+
+    public Generation complete() {
+        return complete;
     }
 
     public Collection<Generation> history() {
@@ -480,6 +486,7 @@ public final class TransactionManager {
             if (!event.isEmpty()) {
                 storage.feed().append(event);
             }
+            complete = next;
             trimHistory();
             storage.faults().reach(CrashPoint.CATALOG_PUBLISH);
         }, provisional.length > 0);
@@ -580,6 +587,7 @@ public final class TransactionManager {
             Generation rebound = rebound(head.get(), rebinding);
             head.set(rebound);
             current.set(retain(rebound));
+            complete = rebound;
             return null;
         });
         recountUnwritten();

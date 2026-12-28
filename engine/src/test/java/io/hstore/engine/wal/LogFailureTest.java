@@ -10,12 +10,18 @@ import io.hstore.engine.page.PowerLoss.Kind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class LogFailureTest {
@@ -67,22 +73,48 @@ class LogFailureTest {
     }
 
     @Test
-    void aSyncThatFailsWhileTheSegmentRollsAwayIsStillReported() {
+    void theLogDoesNotRollWhileASyncIsFailing() throws Exception {
         try (PowerLoss loss = PowerLoss.watch(directory)) {
             WriteAheadLog wal = WriteAheadLog.open(directory, SEGMENT);
             wal.append(feed(1, 10));
-            AtomicReference<Path> rolled = new AtomicReference<>();
+            AtomicReference<Thread> roller = new AtomicReference<>();
+            AtomicReference<Throwable> refused = new AtomicReference<>();
             loss.failOn(event -> {
-                if (event.kind() != Kind.FORCE || rolled.get() != null) {
+                if (event.kind() != Kind.FORCE || roller.get() != null) {
                     return false;
                 }
-                rolled.set(event.file());
-                wal.append(feed(2, (int) SEGMENT));
+                roller.set(Thread.ofPlatform().start(() -> {
+                    try {
+                        wal.append(feed(2, (int) SEGMENT));
+                    } catch (HStoreException failure) {
+                        refused.set(failure);
+                    }
+                }));
+                while (roller.get().getState() != Thread.State.WAITING && roller.get().getState() != Thread.State.BLOCKED
+                        && roller.get().isAlive()) {
+                    Thread.onSpinWait();
+                }
                 return true;
             });
             assertThrows(HStoreException.class, wal::sync);
-            assertThrows(HStoreException.class, () -> wal.append(feed(3, 10)));
+            roller.get().join();
+            assertNotNull(refused.get());
+            assertEquals(1, wal.segmentCount());
             wal.close();
         }
+    }
+
+    @Test
+    void aGapBetweenSegmentsIsReportedAsDamage() throws IOException {
+        try (WriteAheadLog wal = WriteAheadLog.open(directory, SEGMENT)) {
+            wal.append(feed(1, 10));
+            wal.append(feed(2, 10));
+            wal.append(feed(3, (int) SEGMENT));
+            wal.append(feed(4, 10));
+        }
+        try (Stream<Path> files = Files.list(directory); FileChannel first = FileChannel.open(files.sorted().findFirst().orElseThrow(), StandardOpenOption.WRITE)) {
+            first.truncate(first.size() / 2);
+        }
+        assertThrows(HStoreException.CorruptLog.class, this::transactions);
     }
 }
