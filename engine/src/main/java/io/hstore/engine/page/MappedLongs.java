@@ -88,6 +88,15 @@ final class MappedLongs implements AutoCloseable {
         ENTRY.setRelease(chunks[chunk], position & (CHUNK_BYTES - 1), value);
     }
 
+    long lastUsed(long from) {
+        for (long index = (chunks.length * CHUNK_BYTES - HEADER) / Long.BYTES - 1; index >= from; index--) {
+            if (get(index) != 0) {
+                return index;
+            }
+        }
+        return from - 1;
+    }
+
     void force() {
         file.force(chunks);
     }

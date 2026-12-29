@@ -12,12 +12,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -25,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -121,6 +125,76 @@ class ChannelFailureTest {
         assertThrows(ExecutionException.class, sync::get);
         assertThrows(HStoreException.class, pool::sync);
         assertEquals(1, reported.get());
+    }
+
+    @Test
+    void closingTheStoreDuringAnEvacuationLeavesPagesWhereTheyWereSynced() throws Exception {
+        AtomicInteger copies = new AtomicInteger();
+        AtomicReference<Thread> closer = new AtomicReference<>();
+        FileHandle.channels = (path, options) -> new ForwardingChannel(FileChannel.open(path, options)) {
+            @Override
+            public int write(ByteBuffer source, long position) throws IOException {
+                if (path.toString().endsWith("00000002.seg") && copies.incrementAndGet() == (1 << 20) / 4096) {
+                    closer.get().start();
+                    while (closer.get().getState() != Thread.State.WAITING) {
+                        Thread.onSpinWait();
+                    }
+                }
+                return super.write(source, position);
+            }
+        };
+        PageStore store = PageStore.open(directory, 4096, 2048, 16, List.of());
+        closer.set(Thread.ofPlatform().unstarted(store::close));
+        List<Long> pages = filled(store, 1_024);
+        store.sync();
+        store.sealActive(1);
+        assertThrows(HStoreException.TransientIo.class, () -> store.evacuate(1));
+        closer.get().join();
+        assertTrue(pages.stream().allMatch(page -> store.segmentOf(page) == 1));
+    }
+
+    private static List<Long> filled(PageStore store, int count) {
+        List<Long> pages = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            long pageId = store.allocate(store.pageSize());
+            MemorySegment image = MemorySegment.ofArray(new byte[store.pageSize()]);
+            int payload = store.pageSize() - PageHeader.SIZE;
+            new PageHeader(PageType.LEAF, 1, 0, pageId, 1, payload, 1, 1, 0, 0, 0, 0).writeTo(ByteCursor.over(image));
+            PageHeader.seal(image, payload);
+            store.write(pageId, image);
+            store.references().store(PageId.indexOf(pageId), 1);
+            pages.add(pageId);
+        }
+        return pages;
+    }
+
+    @Test
+    void aReadErrorWhileEvacuatingKeepsTheSegmentAndMovesEachReadablePageOnce() throws IOException {
+        AtomicBoolean failing = new AtomicBoolean();
+        FileHandle.channels = (path, options) -> new ForwardingChannel(FileChannel.open(path, options)) {
+            @Override
+            public int read(ByteBuffer target, long position) throws IOException {
+                if (failing.get() && path.toString().endsWith("00000001.seg") && position + target.remaining() > 3L << 20) {
+                    throw new IOException("injected");
+                }
+                return super.read(target, position);
+            }
+        };
+        try (PageStore store = PageStore.open(directory, 4096, 2048, 16, List.of())) {
+            List<Long> pages = filled(store, 1_024);
+            store.sealActive(1);
+            failing.set(true);
+            String message = assertThrows(HStoreException.CorruptPage.class, () -> store.evacuate(1)).getMessage();
+            assertTrue(message.contains("read failed"), message);
+            long moved = pages.stream().filter(page -> store.segmentOf(page) != 1).count();
+            assertTrue(moved >= 500 && moved < 800, "moved " + moved);
+            long written = store.bytesWritten();
+            assertThrows(HStoreException.CorruptPage.class, () -> store.evacuate(1));
+            assertEquals(written, store.bytesWritten());
+            failing.set(false);
+            assertTrue(store.evacuate(1).emptied());
+            pages.forEach(page -> PageHeader.verify(store.read(page), page));
+        }
     }
 
     @Test

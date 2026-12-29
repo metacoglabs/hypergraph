@@ -50,6 +50,10 @@ public final class ReferenceCounts implements AutoCloseable {
         return overlay == UNCHANGED ? file.get(index) : overlay;
     }
 
+    long stored(long index) {
+        return file.get(index);
+    }
+
     public void set(long index, long entry) {
         changed.put(index, entry);
     }

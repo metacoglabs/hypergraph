@@ -93,7 +93,7 @@ public record PageHeader(
         if (format != FORMAT) {
             throw HStoreException.corrupt(expectedPageId, "unsupported page format " + format);
         }
-        PageType type = PageType.of(in.getUnsignedByte());
+        int type = in.getUnsignedByte();
         int schema = in.getUnsignedByte();
         int flags = in.getUnsignedByte();
         long pageId = in.getLong();
@@ -117,6 +117,6 @@ public record PageHeader(
         if (actual != checksum) {
             throw HStoreException.corrupt(expectedPageId, "checksum mismatch");
         }
-        return new PageHeader(type, schema, flags, pageId, epoch, payloadLength, slotCount, logicalCount, lower, upper, height, fingerprint);
+        return new PageHeader(PageType.of(type), schema, flags, pageId, epoch, payloadLength, slotCount, logicalCount, lower, upper, height, fingerprint);
     }
 }

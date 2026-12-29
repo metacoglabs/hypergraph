@@ -7,6 +7,7 @@ import io.hstore.engine.catalog.Branch;
 import io.hstore.engine.catalog.Slot;
 import io.hstore.engine.feed.CommitEvent;
 import io.hstore.engine.page.PowerLoss;
+import io.hstore.engine.page.SegmentInfo;
 import io.hstore.engine.topology.EdgeKind;
 import io.hstore.engine.topology.Incidence;
 import io.hstore.engine.tree.TreeVerifier;
@@ -164,6 +165,64 @@ class PowerLossTest {
                 assertEquals(members, engine.read(snapshot -> snapshot.requireEdge(edge).stream().toList()));
                 engine.verifyReferences();
             }
+        }
+    }
+
+    static Stream<Arguments> unfinishedLoads() {
+        return Stream.of(PowerLoss.Tear.NOTHING, PowerLoss.Tear.HALF_LAST, PowerLoss.Tear.FLIP_LAST)
+                .flatMap(tear -> Stream.of(Arguments.of(tear, false), Arguments.of(tear, true)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("unfinishedLoads")
+    void pagesAnUnfinishedLoadNeverWroteDoNotStopCompaction(PowerLoss.Tear tear, boolean pageCounterLost) throws Exception {
+        EngineOptions options = options(Durability.SYNC, WalMode.PAGE_REFERENCES).withPagesPerSegment(64);
+        List<Incidence> members = LongStream.range(0, 20_000).mapToObj(i -> Incidence.of(i * 7)).toList();
+        ByteBuffer counter = ByteBuffer.allocate(Long.BYTES);
+        long kept;
+        try (PowerLoss loss = PowerLoss.watch(directory)) {
+            StorageEngine engine = StorageEngine.open(directory, options);
+            kept = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            long unfinished = engine.write(txn -> txn.createEdge(EngineTest.EDGE, EdgeKind.SET));
+            engine.write(txn -> {
+                txn.load(kept, members);
+                return null;
+            });
+            engine.checkpoint();
+            engine.write(txn -> {
+                members.subList(0, 19_000).forEach(member -> txn.remove(kept, member.member()));
+                return null;
+            });
+            engine.checkpoint();
+            try (FileChannel pages = FileChannel.open(directory.resolve("data/segments/pages.dir"), StandardOpenOption.READ)) {
+                pages.read(counter, 8);
+            }
+            for (int i = 0; i < 4; i++) {
+                String key = "earlier-" + i;
+                engine.write(txn -> txn.createNode(EngineTest.NODE, key));
+            }
+            engine.begin().load(unfinished, members);
+            loss.powerOff();
+            engine.halt();
+            loss.restore(file -> file.toString().endsWith(".seg") ? tear : PowerLoss.Tear.ALL, new Random(1));
+        }
+        if (pageCounterLost) {
+            try (FileChannel pages = FileChannel.open(directory.resolve("data/segments/pages.dir"), StandardOpenOption.WRITE)) {
+                pages.write(counter.flip(), 8);
+            }
+        }
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            for (int i = 0; i < 4; i++) {
+                String key = "later-" + i;
+                engine.compact();
+                engine.write(txn -> txn.createNode(EngineTest.NODE, key));
+            }
+            engine.compact();
+            assertEquals(members.subList(19_000, 20_000), engine.read(snapshot -> snapshot.requireEdge(kept).stream().toList()));
+            engine.verifyReferences();
+            long live = engine.liveness().values().stream().mapToLong(Long::longValue).sum();
+            long stored = engine.stats().segments().stream().mapToLong(SegmentInfo::bytes).sum();
+            assertTrue(stored < 2 * live + (128 << 10), "segments hold " + stored + " bytes for " + live + " live");
         }
     }
 

@@ -28,6 +28,10 @@ public final class PageStore implements AutoCloseable {
     public record Scan(long[] dead, long[] unreferenced, long unplaced) {
     }
 
+    public record Evacuation(long bytes, boolean emptied) {
+    }
+
+    private static final int WINDOW_BYTES = 1 << 20;
     private static final long PASS_BYTES = 4L << 20;
     private static final long FIRST_SEGMENT_BYTES = 8L << 20;
     private static final long GROWTH_FRACTION = 8;
@@ -181,25 +185,56 @@ public final class PageStore implements AutoCloseable {
         return pending == null || pending.get() == 0;
     }
 
-    public long evacuate(int segment) {
+    public boolean releasesPending() {
+        return releasedCount > 0;
+    }
+
+    public Evacuation evacuate(int segment) {
         SegmentFile file = files.get(segment);
-        MemorySegment view = file == null ? MemorySegment.NULL : file.view();
-        long units = view.byteSize() / PageId.UNIT_BYTES;
+        int windowBytes = Math.max(WINDOW_BYTES, 2 * pageSize);
+        MemorySegment window = MemorySegment.NULL;
+        long start = 0;
         long[] moved = new long[96];
         int count = 0;
         long pass = 0;
         long total = 0;
-        for (long unit = 0; unit < units; ) {
-            long position = unit * PageId.UNIT_BYTES;
-            long address = PageHeader.startsAt(view, position) ? addresses.get(PageId.indexOf(PageHeader.pageIdAt(view, position))) : PageAddress.NONE;
-            if (address == PageAddress.NONE || PageAddress.segmentOf(address) != segment || PageAddress.offsetOf(address) != unit) {
-                unit++;
+        boolean skipped = false;
+        String failure = "";
+        long size = 0;
+        try {
+            size = file == null ? 0 : file.unitsOnDisk() * PageId.UNIT_BYTES;
+        } catch (HStoreException.TransientIo e) {
+            failure = ": " + e.getMessage();
+            skipped = true;
+        }
+        for (long position = 0; position < size; ) {
+            if (position == 0 || position + pageSize > start + windowBytes) {
+                try {
+                    window = file.bytes(position, windowBytes);
+                } catch (HStoreException.TransientIo e) {
+                    failure = ": " + e.getMessage();
+                    skipped = true;
+                    break;
+                }
+                start = position;
+            }
+            long at = position - start;
+            long address = PageHeader.startsAt(window, at) ? addresses.get(PageId.indexOf(PageHeader.pageIdAt(window, at))) : PageAddress.NONE;
+            if (address == PageAddress.NONE || PageAddress.segmentOf(address) != segment
+                    || PageAddress.offsetOf(address) != position / PageId.UNIT_BYTES) {
+                position += PageId.UNIT_BYTES;
                 continue;
             }
-            long pageId = PageHeader.pageIdAt(view, position);
+            long pageId = PageHeader.pageIdAt(window, at);
             int pageUnits = PageAddress.unitsOf(address);
-            MemorySegment image = view.asSlice(position, Math.min((long) pageUnits * PageId.UNIT_BYTES, view.byteSize() - position));
-            MemorySegment bytes = image.asSlice(0, PageHeader.SIZE + PageHeader.verify(image, pageId).payloadLength());
+            MemorySegment image = window.asSlice(at, Math.min((long) pageUnits * PageId.UNIT_BYTES, window.byteSize() - at));
+            int length = readable(image, pageId);
+            if (length == 0) {
+                skipped = true;
+                position += PageId.UNIT_BYTES;
+                continue;
+            }
+            MemorySegment bytes = image.asSlice(0, length);
             long to;
             allocation.lock();
             try {
@@ -223,15 +258,39 @@ public final class PageStore implements AutoCloseable {
                 count = 0;
                 pass = 0;
             }
-            unit += pageUnits;
+            position += (long) pageUnits * PageId.UNIT_BYTES;
         }
         repoint(moved, count);
         AtomicLong left = live.get(segment);
-        if (left != null && left.get() > 0) {
-            throw HStoreException.corrupt(PageId.NONE, "segment " + segment + " still holds " + left.get()
-                    + " bytes of pages that could not be read and moved; it is kept");
+        long kept = left == null ? 0 : Math.max(0, left.get());
+        boolean emptied = !skipped && kept == 0;
+        if (!emptied && holdsCountedPages(segment)) {
+            throw HStoreException.corrupt(PageId.NONE, "segment " + segment + " still holds " + kept
+                    + " bytes of pages that could not be read and moved; it is kept" + failure);
         }
-        return total;
+        return new Evacuation(total, emptied);
+    }
+
+    private static int readable(MemorySegment image, long pageId) {
+        try {
+            return PageHeader.SIZE + PageHeader.verify(image, pageId).payloadLength();
+        } catch (HStoreException.CorruptPage _) {
+            return 0;
+        }
+    }
+
+    private boolean holdsCountedPages(int segment) {
+        if (!references.trusted()) {
+            return true;
+        }
+        long end = pageNumbers();
+        for (long index = 1; index < end; index++) {
+            long address = addresses.get(index);
+            if (address != PageAddress.NONE && PageAddress.segmentOf(address) == segment && references.stored(index) > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void repoint(long[] moved, int count) {
