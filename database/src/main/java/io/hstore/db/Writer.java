@@ -522,6 +522,16 @@ public final class Writer extends Reader {
                 }
             });
         }
+        try {
+            return purge(target, revisions, sections, owned, touched);
+        } catch (RuntimeException | Error failure) {
+            txn.fail();
+            throw failure;
+        }
+    }
+
+    private Documents.Purged purge(Atom target, List<Revision> revisions, List<List<Section>> sections, List<Long> owned, Set<Long> touched) {
+        long document = target.id();
         int count = 0;
         long bytes = 0;
         for (int i = 0; i < revisions.size(); i++) {
@@ -549,7 +559,7 @@ public final class Writer extends Reader {
                         }
                     });
                 }
-            } catch (HStoreException released) {
+            } catch (HStoreException.InvalidSchema released) {
                 LOG.log(System.Logger.Level.DEBUG, "generation {0} was released during a purge", generation.id());
             }
         }

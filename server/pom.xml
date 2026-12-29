@@ -91,7 +91,6 @@
                                 <buildArg>--gc=serial</buildArg>
                                 <buildArg>-H:+ReportExceptionStackTraces</buildArg>
                                 <buildArg>-H:+UnlockExperimentalVMOptions</buildArg>
-                                <buildArg>-H:+SharedArenaSupport</buildArg>
                                 <buildArg>--enable-url-protocols=http,https</buildArg>
                                 <buildArg>-march=compatibility</buildArg>
                                 <buildArg>--initialize-at-build-time=io.hstore.server.Logging$Finder,io.hstore.server.Logging$Sink</buildArg>

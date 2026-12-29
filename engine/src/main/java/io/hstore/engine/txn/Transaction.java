@@ -330,6 +330,12 @@ public final class Transaction extends View implements AutoCloseable {
         ops.add(op);
     }
 
+    public void fail() {
+        if (state == State.ACTIVE) {
+            state = State.FAILED;
+        }
+    }
+
     private void requireActive() {
         if (state != State.ACTIVE) {
             throw new IllegalStateException("transaction " + id + " is " + state);

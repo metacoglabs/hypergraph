@@ -11,8 +11,11 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,9 +71,6 @@ class PageStoreTest {
         }
         try (PageStore reopened = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, segments)) {
             written.forEach((pageId, image) -> assertArrayEquals(image, bytes(reopened.read(pageId))));
-            long first = ids.getFirst();
-            reopened.read(first);
-            assertTrue(reopened.mappedBytes(reopened.segmentOf(first)) > 0);
         }
     }
 
@@ -88,21 +88,49 @@ class PageStoreTest {
     }
 
     @Test
-    void finishedSegmentsAreMappedAndTheGrowingOneIsNotUntilItGrows() {
+    void readingFromAMissingSegmentFailsWithoutCreatingIt() throws Exception {
+        List<SegmentInfo> segments;
+        long page;
         try (PageStore store = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, List.of())) {
-            long finished = write(store, PAGE_SIZE);
-            fillPastOneSegment(store);
-            long growing = write(store, PAGE_SIZE);
-            store.read(finished);
-            store.read(growing);
-            assertTrue(store.mappedBytes(store.segmentOf(finished)) >= (long) PAGES_PER_SEGMENT * PAGE_SIZE - PAGE_SIZE);
-            assertEquals(0, store.mappedBytes(store.segmentOf(growing)));
-            for (int i = 0; i < 1100; i++) {
-                write(store, PAGE_SIZE);
+            page = write(store, PAGE_SIZE);
+            store.checkpoint();
+            segments = store.segments();
+        }
+        Path file = directory.resolve("00000001.seg");
+        try (PageStore store = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, segments)) {
+            Files.delete(file);
+            assertThrows(HStoreException.TransientIo.class, () -> store.read(page));
+            assertFalse(Files.exists(file));
+        }
+    }
+
+    @Test
+    void aZeroedPageNumberIsReportedAsCorrupt() {
+        long page = PageId.pack(7, 1);
+        byte[] image = page(new Random(1), page, PAGE_SIZE);
+        ByteBuffer.wrap(image).putLong(8, 0);
+        assertThrows(HStoreException.CorruptPage.class, () -> PageHeader.verify(MemorySegment.ofArray(image), page));
+    }
+
+    @Test
+    void anUnknownPageTypeWithAValidChecksumIsReportedAsCorrupt() {
+        long page = PageId.pack(7, 1);
+        byte[] image = page(new Random(1), page, PAGE_SIZE);
+        image[5] = 9;
+        PageHeader.assign(MemorySegment.ofArray(image), page);
+        assertThrows(HStoreException.CorruptPage.class, () -> PageHeader.verify(MemorySegment.ofArray(image), page));
+    }
+
+    @Test
+    void aPageCutShortIsReportedAsCorrupt() throws Exception {
+        try (PageStore store = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, List.of())) {
+            long page = write(store, PAGE_SIZE);
+            for (long length : new long[]{PAGE_SIZE - 1, PageHeader.SIZE, PageHeader.SIZE - 1, 0}) {
+                try (FileChannel segment = FileChannel.open(directory.resolve("00000001.seg"), StandardOpenOption.WRITE)) {
+                    segment.truncate(length);
+                }
+                assertThrows(HStoreException.CorruptPage.class, () -> PageHeader.verify(store.read(page), page), "cut to " + length);
             }
-            long later = write(store, PAGE_SIZE);
-            store.read(later);
-            assertTrue(store.mappedBytes(store.segmentOf(later)) > 4L << 20);
         }
     }
 
@@ -126,7 +154,6 @@ class PageStoreTest {
             assertArrayEquals(expected, seen.getFirst());
             long after = write(store, PAGE_SIZE);
             assertEquals(store.segmentOf(before), store.segmentOf(after));
-            assertEquals(0, store.mappedBytes(store.segmentOf(after)));
             assertArrayEquals(expected, bytes(store.read(before)));
             assertArrayEquals(image(new Random(PAGE_SIZE / 2), PAGE_SIZE / 2), bytes(store.read(written[0])));
             store.sync();
@@ -269,7 +296,7 @@ class PageStoreTest {
     }
 
     @Test
-    void readersKeepSeeingWholePagesWhileOldMapsAreClosed() throws Exception {
+    void readersKeepSeeingWholePagesWhileOthersAreWritten() throws Exception {
         int pages = 6_000;
         long[] ids = new long[pages];
         byte[][] images = new byte[pages][];

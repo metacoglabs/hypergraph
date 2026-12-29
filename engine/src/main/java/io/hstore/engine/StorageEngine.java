@@ -37,6 +37,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -88,7 +90,7 @@ public final class StorageEngine implements AutoCloseable {
     private volatile long wakeAtPages = Long.MAX_VALUE;
     private volatile boolean closed;
 
-    private StorageEngine(Path directory, EngineOptions options, FileChannel lockChannel, FileLock lock) {
+    private StorageEngine(Path directory, EngineOptions options, FileChannel lockChannel, FileLock lock, Deque<Runnable> opened) {
         this.directory = directory;
         this.options = options;
         this.lockChannel = lockChannel;
@@ -97,11 +99,14 @@ public final class StorageEngine implements AutoCloseable {
         CatalogImage checkpoint = Recovery.discover(catalog);
         this.pages = PageStore.open(directory.resolve("data").resolve("segments"), options.pageSize(), options.pagesPerSegment(),
                 options.maxOpenSegmentFiles(), checkpoint.segments(), checkpoint.checkpointLsn());
+        opened.push(pages::close);
         this.wal = WriteAheadLog.open(directory.resolve("wal").resolve("segments"), options.walSegmentBytes(), options.faults());
+        opened.push(wal::close);
         pages.onSyncFailure(wal::fail);
         this.slots = new SlotRegistry(options.slots());
         FeedCodec codec = new FeedCodec(slots);
         this.feed = ChangeFeed.open(directory.resolve("feed"), codec, options.walSegmentBytes());
+        opened.push(feed::close);
         syncRoot();
         this.cache = new NodeCache(options.nodeCacheBytes(), options.pageSize());
         PagedNodeSource source = new PagedNodeSource(pages, cache);
@@ -140,10 +145,15 @@ public final class StorageEngine implements AutoCloseable {
                 channel.close();
                 throw HStoreException.invalid("database " + directory + " is opened by another process");
             }
+            Deque<Runnable> opened = new ArrayDeque<>();
             try {
-                return new StorageEngine(directory, options, channel, lock);
+                return new StorageEngine(directory, options, channel, lock, opened);
             } catch (RuntimeException | Error failure) {
-                channel.close();
+                try (channel) {
+                    closeAll(opened.toArray(Runnable[]::new));
+                } catch (RuntimeException | Error secondary) {
+                    failure.addSuppressed(secondary);
+                }
                 throw failure;
             }
         } catch (IOException e) {

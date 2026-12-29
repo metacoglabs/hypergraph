@@ -58,7 +58,7 @@ Sizes are computed exactly before writing (`varLongSize`, `signedVarLongSize`, `
 * the format is not `1`;
 * the type is unknown;
 * `pageId != expectedPageId` (a directory entry that points at the wrong image);
-* `80 + payloadLength` exceeds the bytes read;
+* fewer than 80 bytes were read, or `80 + payloadLength` exceeds the bytes read;
 * the CRC does not match.
 
 `NodeCodec.decode` also rejects an image whose `schema` differs from the schema of the tree being read.
@@ -302,66 +302,53 @@ Compared with fixed page slots, packing removes almost all internal fragmentatio
 `PageStore.read(pageId)` looks the number up in the directory, then asks that segment for at most `units × 64` bytes
 at `offset × 64`. A number with no entry fails with `corrupt(pageId, "page has no address")`.
 
-Each segment file has a read-only memory map. If the map covers the image, `read` copies exactly
-`80 + payloadLength` bytes out of it into a new heap array and returns that. There is no system call, and the raw
-bytes stay in the OS page cache rather than on the Java heap, which only holds the decoded nodes in `NodeCache`.
+`read` borrows the file from the `FilePool`, reads that many bytes with one positional read into a new heap array, and
+returns the first `80 + payloadLength` of them. The raw bytes also stay in the OS page cache, so a page that was read
+recently comes back without touching the disk. The decoded node goes into `NodeCache`, and a hit there needs no read
+at all.
 
-The copy is deliberate. `ByteCursor` reads one byte at a time through `MemorySegment`, and the JIT only makes that
-fast when every segment it sees is the same kind. Decoding straight from the map, while the WAL, catalog and
-feed decode from heap arrays, made decoding two to five times slower everywhere in a microbenchmark. Copying a
-page costs well under a microsecond and keeps every decoder on heap memory.
+Segment files are not memory-mapped. When the disk can't return a mapped page, the operating system sends the process
+a signal instead of failing one call. In the native image that ends the server, and on a JVM it can do the same in
+compiled code. A failed file read is an `IOException`, which becomes `TransientIo` for the query that needed the page,
+and other queries carry on. The price is a system call for each page that isn't in the node cache. `pages.dir` and
+`pages.ref` are still mapped, so a disk error in one of those can still end the process.
 
-If the image ends past the map, the file may need mapping again:
+If a read fails while a checkpoint is updating the reference counts, the counts are no longer trusted. No data is
+affected, but dead pages aren't released until the database is opened again and the counts are rebuilt.
 
-* A sealed segment is remapped at its current size right away. The store seals a segment when it rolls to the
-  next one, and seals every segment except the active one when it opens.
-* The active segment is remapped only after the file has grown 4 MiB past the map. Until then, reads near the end
-  of the file use `pread`. This keeps a segment that is still filling up from being remapped on every new page.
-
-Each map has its own `Arena.ofShared()`. When a segment is remapped, the old map is closed as soon as the new one is
-in place, and deleting or closing a segment closes its map. A deleted segment's disk space therefore comes back
-straight away instead of whenever the garbage collector gets to the map. A read that was copying from a map when it
-was closed gets an `IllegalStateException`, sees that the map is no longer alive, and reads again from the current
-one. Readers only touch a map for the length of one copy, and compaction only deletes segments that no reader can
-reach, so this retry is rare. Closing a shared arena in a Native Image build needs `-H:+SharedArenaSupport`, which
-GraalVM still lists as experimental; the `native` profile in `server/pom.xml` turns it on. Segment files are only
-ever appended to or deleted, never truncated, so a map can't end up pointing past the end of its file.
-
-`pread` doesn't know how long an image is until it has the header, so it takes one or two system calls:
-
-1. Allocate a buffer of `min(units × 64, 4096)` bytes and read it at `offset × 64`.
-2. If at least 80 bytes came back, compute `length = 80 + payloadLength` from header offset 24:
-   * if `length` is larger than `units × 64`, the header is corrupt; return the buffer and let `verify` fail it;
-   * if the first read already has `length` bytes, return those;
-   * otherwise allocate a buffer of exactly `length` bytes, copy in what was read, and read the rest.
-
-A short read at the end of the file returns what it got, and the header check rejects it. Both paths return
-read-only memory, so nothing can write into a stored image through a read.
+* A short read at the end of the file returns what it got, and `verify` rejects it.
+* A `payloadLength` that is too large returns everything that was read, and `verify` rejects that too.
+* A segment file that has disappeared fails the read. It is never created again by reading.
+* The result is read-only memory, so nothing can write into a stored image through a read.
 
 ### Open files (`FilePool`)
 
 A store does not keep a file open per segment. `PageStore` owns a `FilePool` of at most `max_open_segment_files`
-(`EngineOptions.maxOpenSegmentFiles`, default 256) open `FileHandle`s, and every write, `pread`, map and sync on a
+(`EngineOptions.maxOpenSegmentFiles`, default 256) open `FileHandle`s, and every read, write and sync on a
 segment borrows its handle from the pool for the length of that one call:
 
 * Opening the store only lists the segment files and reads their sizes with `stat`. A file is opened the first
   time a call needs it, and rolling to a new segment opens (and creates) the new file straight away.
 * A handle in use by a call is never closed. When the pool is full, the handle that has gone unused the longest is
   closed to make room. If every handle is in use, the caller waits until one is returned.
-* A file closed to make room is forced first if it has writes no sync has covered yet. A failed force puts the file
-  back in the unsynced set and fails the call that needed the room.
+* Borrowing a handle that is already open takes no lock, only a counter on that handle. The pool's lock is for
+  opening, closing and waiting.
+* A segment has one handle for writes and syncs and up to eight for reads, picked by thread, because a `FileChannel`
+  makes the threads that share it wait for each other. Each one counts toward the limit. Once the pool is full, a
+  reader uses any handle of that segment that is already open before it opens another.
+* A file closed to make room is forced first if it has writes no sync has covered yet. If that fails, so does the call
+  that needed the room. After a failed sync, files are closed without another one, so reads keep working.
 * Each write marks its file unsynced. `sync()` forces only the unsynced files and takes them out of the set.
 * Deleting or closing a segment closes its handle once no call is using it. A deleted segment's entry refuses to
   open again, so a late sync can't recreate the file.
 
-A memory map does not need its file to stay open, so a sealed segment that is mapped is read without a handle at
-all. Its handle is closed like any other once it is the least recently used. The map is only replaced when the
-segment grows past it, which takes a handle again for the `map` call.
+A database with more segment files than the pool can hold opens and closes files as reads move between them, so raise
+the limit if its reads are spread over all of them.
 
 ### Interrupted threads
 
-A `FileChannel` closes itself, for every thread using it, when a thread is interrupted during a read, write, sync or
-map on it. Commits, reads and feed subscribers run on the caller's threads, and callers do interrupt them, for
+A `FileChannel` closes itself, for every thread using it, when a thread is interrupted during a read, write or
+sync on it. Commits, reads and feed subscribers run on the caller's threads, and callers do interrupt them, for
 example when a request times out. Before this was handled, one interrupted commit closed the write-ahead log and
 every later commit failed until the process restarted.
 

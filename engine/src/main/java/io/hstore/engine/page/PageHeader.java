@@ -67,10 +67,6 @@ public record PageHeader(
         return ByteCursor.over(page).position(PAYLOAD_LENGTH_OFFSET).getInt();
     }
 
-    static int payloadLengthAt(MemorySegment file, long position) {
-        return file.get(INT, position + PAYLOAD_LENGTH_OFFSET);
-    }
-
     static boolean startsAt(MemorySegment file, long position) {
         return position + SIZE <= file.byteSize() && file.get(INT, position) == MAGIC;
     }
@@ -85,6 +81,9 @@ public record PageHeader(
     }
 
     public static PageHeader verify(MemorySegment page, long expectedPageId) {
+        if (page.byteSize() < SIZE) {
+            throw HStoreException.corrupt(expectedPageId, "page is cut short at " + page.byteSize() + " bytes");
+        }
         ByteCursor in = ByteCursor.over(page);
         if (in.getInt() != MAGIC) {
             throw HStoreException.corrupt(expectedPageId, "bad page magic");
@@ -108,7 +107,7 @@ public record PageHeader(
         long fingerprint = in.getLong();
         int checksum = in.getInt();
         if (pageId != expectedPageId) {
-            throw HStoreException.corrupt(expectedPageId, "page identity mismatch, found " + PageId.unpack(pageId));
+            throw HStoreException.corrupt(expectedPageId, "page identity mismatch, found #" + PageId.indexOf(pageId) + "." + PageId.reuseOf(pageId));
         }
         if (payloadLength < 0 || SIZE + (long) payloadLength > page.byteSize()) {
             throw HStoreException.corrupt(expectedPageId, "payload length out of bounds");
@@ -117,6 +116,12 @@ public record PageHeader(
         if (actual != checksum) {
             throw HStoreException.corrupt(expectedPageId, "checksum mismatch");
         }
-        return new PageHeader(PageType.of(type), schema, flags, pageId, epoch, payloadLength, slotCount, logicalCount, lower, upper, height, fingerprint);
+        PageType known;
+        try {
+            known = PageType.of(type);
+        } catch (IllegalArgumentException e) {
+            throw HStoreException.corrupt(expectedPageId, e.getMessage());
+        }
+        return new PageHeader(known, schema, flags, pageId, epoch, payloadLength, slotCount, logicalCount, lower, upper, height, fingerprint);
     }
 }

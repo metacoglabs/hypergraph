@@ -9,12 +9,13 @@ import java.io.IOException;
 import java.io.SyncFailedException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -22,13 +23,17 @@ import java.util.function.Consumer;
 
 final class FilePool {
 
+    private static final int NOT_OPEN = -1;
+
     private final int capacity;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition released = lock.newCondition();
-    private final LinkedHashSet<Entry> idle = new LinkedHashSet<>();
+    private final Set<Entry> opened = new HashSet<>();
     private final Set<Entry> unsynced = ConcurrentHashMap.newKeySet();
     private final AtomicLong forces = new AtomicLong();
-    private int open;
+    private int closing;
+    private volatile int waiting;
+    private volatile boolean crowded;
     private volatile boolean closed;
     private volatile IOException failure;
     private volatile Consumer<Throwable> onSyncFailure = _ -> {
@@ -45,6 +50,18 @@ final class FilePool {
         return new Entry(path);
     }
 
+    Entry reader(Entry[] readers) {
+        Entry own = readers[(int) (Thread.currentThread().threadId() % readers.length)];
+        if (crowded && !own.isOpen()) {
+            for (Entry other : readers) {
+                if (other.isOpen()) {
+                    return other;
+                }
+            }
+        }
+        return own;
+    }
+
     void close() {
         lock.lock();
         try {
@@ -57,7 +74,7 @@ final class FilePool {
     int open() {
         lock.lock();
         try {
-            return open;
+            return opened.size() + closing;
         } finally {
             lock.unlock();
         }
@@ -106,45 +123,73 @@ final class FilePool {
         return cause;
     }
 
-    private FileHandle acquire(Entry entry) throws IOException {
+    private FileHandle acquire(Entry entry, boolean creating) throws IOException {
+        if (!entry.closed && !closed && entry.lease()) {
+            return entry.handle;
+        }
         lock.lock();
         try {
             while (true) {
                 if (entry.closed || closed) {
                     throw new ClosedChannelException();
                 }
-                if (entry.handle != null) {
-                    if (entry.users++ == 0) {
-                        idle.remove(entry);
+                if (entry.lease()) {
+                    return entry.handle;
+                }
+                if (opened.size() + closing < capacity) {
+                    if (!creating && !Files.exists(entry.path)) {
+                        throw new NoSuchFileException(entry.path.toString());
                     }
-                    return entry.handle;
-                }
-                if (open < capacity) {
                     entry.handle = openCreating(entry.path);
-                    entry.users = 1;
-                    open++;
+                    entry.users.set(1);
+                    opened.add(entry);
+                    crowded = opened.size() + closing >= capacity;
                     return entry.handle;
                 }
-                Iterator<Entry> oldest = idle.iterator();
-                if (!oldest.hasNext()) {
-                    released.awaitUninterruptibly();
-                    continue;
-                }
-                Entry victim = oldest.next();
-                oldest.remove();
-                FileHandle handle = victim.handle;
-                victim.handle = null;
-                lock.unlock();
+                waiting++;
                 try {
-                    victim.retire(handle);
+                    Entry victim = takeLeastRecentlyUsed();
+                    if (victim == null) {
+                        released.awaitUninterruptibly();
+                        continue;
+                    }
+                    retire(victim);
                 } finally {
-                    lock.lock();
-                    open--;
-                    released.signalAll();
+                    waiting--;
                 }
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    private Entry takeLeastRecentlyUsed() {
+        while (true) {
+            Entry oldest = null;
+            for (Entry candidate : opened) {
+                if (candidate.users.get() == 0 && (oldest == null || candidate.lastUsed - oldest.lastUsed < 0)) {
+                    oldest = candidate;
+                }
+            }
+            if (oldest == null || oldest.users.compareAndSet(0, NOT_OPEN)) {
+                return oldest;
+            }
+        }
+    }
+
+    private void retire(Entry victim) throws IOException {
+        FileHandle handle = victim.handle;
+        victim.handle = null;
+        opened.remove(victim);
+        closing++;
+        lock.unlock();
+        try {
+            victim.retire(handle);
+        } finally {
+            lock.lock();
+            closing--;
+            crowded = opened.size() + closing >= capacity;
+            released.signalAll();
         }
     }
 
@@ -163,16 +208,14 @@ final class FilePool {
     }
 
     private void release(Entry entry) {
-        lock.lock();
-        try {
-            if (--entry.users == 0) {
-                if (!entry.closed) {
-                    idle.add(entry);
-                }
+        entry.lastUsed = System.nanoTime();
+        if (entry.users.decrementAndGet() == 0 && waiting > 0) {
+            lock.lock();
+            try {
                 released.signalAll();
+            } finally {
+                lock.unlock();
             }
-        } finally {
-            lock.unlock();
         }
     }
 
@@ -182,24 +225,31 @@ final class FilePool {
         try {
             entry.closed = true;
             unsynced.remove(entry);
-            while (entry.users > 0) {
-                released.awaitUninterruptibly();
+            waiting++;
+            try {
+                while (entry.users.get() != NOT_OPEN && !entry.users.compareAndSet(0, NOT_OPEN)) {
+                    released.awaitUninterruptibly();
+                }
+            } finally {
+                waiting--;
             }
-            idle.remove(entry);
             handle = entry.handle;
             entry.handle = null;
+            if (handle == null) {
+                return;
+            }
+            opened.remove(entry);
+            closing++;
         } finally {
             lock.unlock();
-        }
-        if (handle == null) {
-            return;
         }
         try {
             handle.close();
         } finally {
             lock.lock();
             try {
-                open--;
+                closing--;
+                crowded = opened.size() + closing >= capacity;
                 released.signalAll();
             } finally {
                 lock.unlock();
@@ -214,11 +264,25 @@ final class FilePool {
         private final ReentrantLock forcing = new ReentrantLock();
         private long durable;
         private FileHandle handle;
-        private int users;
+        private final AtomicInteger users = new AtomicInteger(NOT_OPEN);
+        private volatile long lastUsed;
         private volatile boolean closed;
 
         private Entry(Path path) {
             this.path = path;
+        }
+
+        boolean isOpen() {
+            return users.get() != NOT_OPEN;
+        }
+
+        private boolean lease() {
+            for (int current = users.get(); current != NOT_OPEN; current = users.get()) {
+                if (users.compareAndSet(current, current + 1)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         Path path() {
@@ -226,9 +290,18 @@ final class FilePool {
         }
 
         <T> T call(FileHandle.Io<T> io) throws IOException {
-            FileHandle leased = acquire(this);
+            FileHandle leased = acquire(this, true);
             try {
                 return leased.call(io);
+            } finally {
+                release(this);
+            }
+        }
+
+        void read(FileHandle.Action action) throws IOException {
+            FileHandle leased = acquire(this, false);
+            try {
+                leased.run(action);
             } finally {
                 release(this);
             }
@@ -253,7 +326,7 @@ final class FilePool {
         void force() throws IOException {
             FileHandle leased;
             try {
-                leased = acquire(this);
+                leased = acquire(this, true);
             } catch (ClosedChannelException e) {
                 return;
             }
@@ -293,9 +366,24 @@ final class FilePool {
             }
         }
 
+        private boolean unsettled() {
+            forcing.lock();
+            try {
+                return durable < written.get();
+            } finally {
+                forcing.unlock();
+            }
+        }
+
         private void retire(FileHandle file) throws IOException {
             try (file) {
-                force(file);
+                if (failure == null && unsettled()) {
+                    force(file);
+                }
+            } catch (NoSuchFileException e) {
+                if (!closed) {
+                    throw e;
+                }
             }
         }
     }
