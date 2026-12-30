@@ -223,8 +223,7 @@ moved if their segment is compacted.
    so a segment can be sealed while a few of its pages are still on their way. Candidates are ordered from emptiest to
    fullest. The background pass stops once it has emptied one (`compact(threshold, 1)`); `COMPACT` takes all of them.
 3. Mark the victims `COMPACTING`.
-4. **Move.** `PageStore.evacuate` reads the victim in 1 MiB pieces through the file channel, because a read error in a
-   mapped file can stop the whole process, and looks at one 64-byte unit at a time. Where a page header starts and
+4. **Move.** `PageStore.evacuate` reads the victim in 1 MiB pieces through the file channel and looks at one 64-byte unit at a time. Where a page header starts and
    the directory entry for that header's page number points at exactly this spot, the page is live: it is checked
    with `PageHeader.verify` and its bytes are written to the active segment. Anything else, such as a released page
    or the old copy of a page that has already moved, is skipped. The header holds the page number, not

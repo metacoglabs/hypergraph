@@ -230,7 +230,7 @@ class PowerLossTest {
     void aPageDirectoryWhoseFirstPageNumberWasNeverForcedStillHandsOutNumbers() {
         EngineOptions options = options(Durability.SYNC, WalMode.PAGE_REFERENCES);
         try (PowerLoss loss = PowerLoss.watch(directory)) {
-            loss.crashOn(event -> event.kind() == PowerLoss.Kind.MAPPED_FORCE && event.file().endsWith("pages.ref"));
+            loss.crashOn(event -> event.kind() == PowerLoss.Kind.FORCE && event.file().endsWith("pages.ref"));
             assertThrows(PowerLoss.Cut.class, () -> StorageEngine.open(directory, options));
             loss.restore(PowerLoss.Tear.NOTHING, new Random(1));
         }

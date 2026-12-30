@@ -90,7 +90,7 @@ class StorageFailureTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {".seg", ".dir", ".wal", ".feed"})
+    @ValueSource(strings = {".seg", ".dir", ".ref", ".wal", ".feed"})
     void noCommitIsLostWhenACheckpointIsRetriedAfterAFailedSync(String suffix) {
         Set<Long> acknowledged = new HashSet<>();
         Set<Long> attempted = new HashSet<>();
@@ -101,8 +101,7 @@ class StorageFailureTest {
                 insert(engine, edge, member);
                 acknowledged.add(member);
             }
-            Kind kind = suffix.equals(".dir") ? Kind.MAPPED_FORCE : Kind.FORCE;
-            loss.failOn(once(kind, suffix));
+            loss.failOn(once(Kind.FORCE, suffix));
             assertFalse(attempt(engine::checkpoint));
             assertFalse(attempt(engine::checkpoint), "a checkpoint was accepted after a failed sync");
             assertEquals(acknowledged, members(engine, edge));
@@ -169,7 +168,7 @@ class StorageFailureTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {".seg", ".feed", ".wal"})
+    @ValueSource(strings = {".seg", ".dir", ".ref", ".feed", ".wal"})
     void aRestartAfterAFailedSyncRewritesWhatTheDiskMayHaveDropped(String suffix) {
         try (PowerLoss loss = PowerLoss.watch(directory)) {
             StorageEngine engine = StorageEngine.open(directory, options(Durability.SYNC));
@@ -425,7 +424,7 @@ class StorageFailureTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = Kind.class, names = {"WRITE", "FORCE", "MAPPED_FORCE"})
+    @EnumSource(value = Kind.class, names = {"WRITE", "FORCE"})
     void anyOneFailureFollowedByAPowerCutKeepsEveryAcknowledgedCommit(Kind kind, @TempDir Path root) {
         for (int position = 0; position < 160; position += kind == Kind.WRITE ? 13 : 5) {
             directory = root.resolve(kind + "-" + position);

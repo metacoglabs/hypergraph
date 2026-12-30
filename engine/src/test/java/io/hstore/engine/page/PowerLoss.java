@@ -47,7 +47,6 @@ public final class PowerLoss implements AutoCloseable {
         WRITE,
         TRUNCATE,
         FORCE,
-        MAPPED_FORCE,
         DIRECTORY_FORCE
     }
 
@@ -71,6 +70,9 @@ public final class PowerLoss implements AutoCloseable {
     private record Write(long position, byte[] bytes) implements Op {
     }
 
+    private record Block(long position, byte[] bytes) implements Op {
+    }
+
     private record Truncate(long size) implements Op {
     }
 
@@ -81,8 +83,6 @@ public final class PowerLoss implements AutoCloseable {
         private byte[] durable;
         private final List<Op> pending = new ArrayList<>();
         private boolean entryDurable;
-        private boolean mapped;
-        private byte[] current;
 
         Tracked(byte[] durable, boolean entryDurable) {
             this.durable = durable;
@@ -93,22 +93,9 @@ public final class PowerLoss implements AutoCloseable {
     private static final int BLOCK = 4096;
     private static final Map<Path, PowerLoss> WATCHED = new ConcurrentHashMap<>();
 
-    static {
-        FileHandle.channels = new FileHandle.Channels() {
-            @Override
-            public FileChannel open(Path path, OpenOption... options) throws IOException {
-                PowerLoss owner = owner(path);
-                return owner == null ? FileChannel.open(path, options) : owner.open(key(path), options);
-            }
-
-            @Override
-            public void forced(Path path) {
-                PowerLoss owner = owner(path);
-                if (owner != null) {
-                    owner.mappingForced(key(path));
-                }
-            }
-        };
+    private static FileChannel channel(Path path, OpenOption... options) throws IOException {
+        PowerLoss owner = owner(path);
+        return owner == null ? FileChannel.open(path, options) : owner.open(key(path), options);
     }
 
     private final Path root;
@@ -130,6 +117,7 @@ public final class PowerLoss implements AutoCloseable {
         if (WATCHED.putIfAbsent(loss.root, loss) != null) {
             throw new IllegalStateException(root + " is already watched");
         }
+        FileHandle.channels = PowerLoss::channel;
         return loss;
     }
 
@@ -182,7 +170,7 @@ public final class PowerLoss implements AutoCloseable {
                 } else if (!tracked.entryDurable && (tear == Tear.NOTHING || random.nextBoolean())) {
                     Files.deleteIfExists(path);
                 } else {
-                    images.put(path, tracked.mapped ? mixed(tracked, tear, random) : replayed(tracked, tear, random));
+                    images.put(path, replayed(tracked, table(path) && tear == Tear.FLIP_LAST ? Tear.HALF_LAST : tear, random));
                 }
             }
             if (images.keySet().stream().anyMatch(path -> tears.apply(path) == Tear.RANDOM) && random.nextInt(3) == 0) {
@@ -245,6 +233,8 @@ public final class PowerLoss implements AutoCloseable {
         return switch (op) {
             case Truncate(long size) -> new Image(size < image.bytes().length ? Arrays.copyOf(image.bytes(), Math.toIntExact(size)) : image.bytes(),
                     image.fresh());
+            case Block(long position, byte[] bytes) -> fraction < 1 ? image
+                    : new Image(apply(new Image(image.bytes(), new ArrayList<>()), new Write(position, bytes), 1).bytes(), image.fresh());
             case Write(long position, byte[] bytes) -> {
                 int length = (int) Math.floor(bytes.length * fraction);
                 if (length == 0) {
@@ -270,24 +260,6 @@ public final class PowerLoss implements AutoCloseable {
             end--;
         }
         return end > first ? Optional.of(new long[]{position + first, end - first}) : Optional.empty();
-    }
-
-    private static Image mixed(Tracked tracked, Tear tear, Random random) {
-        byte[] durable = tracked.durable;
-        byte[] current = tracked.current == null ? durable : tracked.current;
-        return switch (tear) {
-            case NOTHING -> new Image(durable.clone(), List.of());
-            case ALL, HALF_LAST, FLIP_LAST -> new Image(current.clone(), List.of());
-            case RANDOM -> {
-                byte[] mixed = new byte[random.nextBoolean() ? durable.length : current.length];
-                for (int block = 0; block < mixed.length; block += BLOCK) {
-                    byte[] source = random.nextBoolean() ? durable : current;
-                    int length = Math.max(0, Math.min(BLOCK, Math.min(mixed.length, source.length) - block));
-                    System.arraycopy(source, Math.min(block, source.length), mixed, block, length);
-                }
-                yield new Image(mixed, List.of());
-            }
-        };
     }
 
     private static void flip(byte[] bytes, long position) {
@@ -331,7 +303,13 @@ public final class PowerLoss implements AutoCloseable {
         source.limit(limit);
         byte[] bytes = new byte[written];
         copy.get(bytes);
-        files.get(file).pending.add(new Write(position, bytes));
+        if (table(file)) {
+            for (int block = 0; block < written; block += BLOCK) {
+                files.get(file).pending.add(new Block(position + block, Arrays.copyOfRange(bytes, block, Math.min(written, block + BLOCK))));
+            }
+        } else {
+            files.get(file).pending.add(new Write(position, bytes));
+        }
         if (fails) {
             throw new IOException("injected: no space left for " + file);
         }
@@ -375,32 +353,8 @@ public final class PowerLoss implements AutoCloseable {
         }
     }
 
-    private synchronized void mapped(Path file) {
-        Tracked tracked = files.get(file);
-        if (tracked != null) {
-            tracked.mapped = true;
-        }
-    }
-
-    private synchronized void mappingForced(Path file) {
-        if (crashed) {
-            return;
-        }
-        if (event(Kind.MAPPED_FORCE, file)) {
-            throw new UncheckedIOException(new IOException("injected: cannot sync " + file));
-        }
-        Tracked tracked = files.get(file);
-        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-            if (tracked.durable.length != channel.size()) {
-                tracked.durable = new byte[Math.toIntExact(channel.size())];
-            }
-            ByteBuffer buffer = ByteBuffer.wrap(tracked.durable);
-            while (buffer.hasRemaining()) {
-                channel.read(buffer, buffer.position());
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+    private static boolean table(Path file) {
+        return file.endsWith("pages.dir") || file.endsWith("pages.ref");
     }
 
     private boolean event(Kind kind, Path file) {
@@ -416,19 +370,6 @@ public final class PowerLoss implements AutoCloseable {
     private void cut() {
         crashed = true;
         atCrash = list(root);
-        files.forEach((path, tracked) -> {
-            if (tracked.mapped && Files.exists(path)) {
-                tracked.current = read(path);
-            }
-        });
-    }
-
-    private static byte[] read(Path file) {
-        try {
-            return Files.readAllBytes(file);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
     }
 
     private static Set<Path> list(Path root) {
@@ -545,17 +486,11 @@ public final class PowerLoss implements AutoCloseable {
 
         @Override
         public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
-            if (mode == MapMode.READ_WRITE) {
-                owner.mapped(file);
-            }
             return delegate.map(mode, position, size);
         }
 
         @Override
         public MemorySegment map(MapMode mode, long offset, long size, Arena arena) throws IOException {
-            if (mode == MapMode.READ_WRITE) {
-                owner.mapped(file);
-            }
             return delegate.map(mode, offset, size, arena);
         }
 

@@ -91,7 +91,7 @@ transactions that never committed, so the recovered state is always a prefix of 
        alt="Compaction copies live page images out of a mostly dead segment and repoints their directory entries; no tree changes">
 </p>
 
-Trees refer to pages by permanent page numbers, and a memory-mapped page directory maps each number to its current
+Trees refer to pages by permanent page numbers, and a page directory held in memory maps each number to its current
 place in a segment. Compaction copies the live images out of a mostly dead segment and changes only their directory
 entries, so no tree, generation or branch is rewritten and commits keep running while it works.
 

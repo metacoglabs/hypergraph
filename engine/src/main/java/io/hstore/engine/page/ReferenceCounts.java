@@ -17,16 +17,16 @@ public final class ReferenceCounts implements AutoCloseable {
     private static final long DEAD = Long.MIN_VALUE;
     private static final long UNCHANGED = Long.MAX_VALUE;
 
-    private final MappedLongs file;
+    private final LongTable file;
     private final LongLongMap changed = new LongLongMap(1 << 12);
     private volatile boolean rebuilt;
 
-    private ReferenceCounts(MappedLongs file) {
+    private ReferenceCounts(LongTable file) {
         this.file = file;
     }
 
     static ReferenceCounts open(Path path) {
-        return new ReferenceCounts(MappedLongs.open(path, MAGIC, FORMAT, "reference counts"));
+        return new ReferenceCounts(LongTable.open(path, MAGIC, FORMAT, REBUILD, "reference counts"));
     }
 
     public static long count(long entry) {
@@ -81,10 +81,14 @@ public final class ReferenceCounts implements AutoCloseable {
         rebuilt = true;
     }
 
+    void trust() {
+        file.header(STATE_OFFSET, TRUSTED);
+        file.force();
+    }
+
     void checkpointed() {
         if (rebuilt) {
-            file.header(STATE_OFFSET, TRUSTED);
-            file.force();
+            trust();
             rebuilt = false;
         }
     }

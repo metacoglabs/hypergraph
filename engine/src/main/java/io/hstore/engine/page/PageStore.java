@@ -80,8 +80,17 @@ public final class PageStore implements AutoCloseable {
     static PageStore open(Path directory, int pageSize, long firstSegmentBytes, int pagesPerSegment, int openFiles,
                           Collection<SegmentInfo> known, long checkpointLsn) {
         PageStore store = new PageStore(directory, pageSize, firstSegmentBytes, pagesPerSegment, openFiles);
-        store.restore(known, checkpointLsn);
-        return store;
+        try {
+            store.restore(known, checkpointLsn);
+            return store;
+        } catch (RuntimeException | Error failure) {
+            try {
+                store.close();
+            } catch (RuntimeException | Error secondary) {
+                failure.addSuppressed(secondary);
+            }
+            throw failure;
+        }
     }
 
     private void restore(Collection<SegmentInfo> known, long checkpointLsn) {
@@ -94,8 +103,8 @@ public final class PageStore implements AutoCloseable {
             addresses.rewrite();
             references.rewrite(addresses.next());
             ReferenceJournal.clear(journal);
-            if (references.fresh() && addresses.next() > 1) {
-                references.distrust();
+            if (references.fresh() && addresses.next() == 1) {
+                references.trust();
             }
             Map<Integer, SegmentInfo> byId = new ConcurrentHashMap<>();
             known.forEach(info -> {
@@ -527,6 +536,9 @@ public final class PageStore implements AutoCloseable {
     }
 
     public void journal(long lsn) {
+        if (!references.trusted()) {
+            references.force();
+        }
         ReferenceJournal.write(directory.resolve(ReferenceJournal.FILE), lsn, references, released, releasedCount);
     }
 
