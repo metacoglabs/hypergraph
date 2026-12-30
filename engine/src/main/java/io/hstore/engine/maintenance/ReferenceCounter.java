@@ -128,10 +128,18 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
         try {
             account(before, after, provisionalThrough(after.id()));
         } catch (RuntimeException | Error failure) {
-            broken = failure;
-            LOG.log(System.Logger.Level.ERROR, "reference counting stopped; the counts will be rebuilt when the database next opens", failure);
-            counts.distrust();
+            distrust(failure);
         }
+    }
+
+    private void distrust(Throwable failure) {
+        broken = failure;
+        try {
+            counts.distrust();
+        } catch (RuntimeException | Error unmarked) {
+            failure.addSuppressed(unmarked);
+        }
+        LOG.log(System.Logger.Level.ERROR, "reference counting stopped; the counts will be rebuilt when the database next opens", failure);
     }
 
     private long[] provisionalThrough(long generation) {
@@ -201,9 +209,7 @@ public final class ReferenceCounter implements ReferenceTracker, AutoCloseable {
                     case Discarded(long[] spilled) -> orphaned(spilled, generation);
                 }
             } catch (RuntimeException | Error failure) {
-                broken = failure;
-                LOG.log(System.Logger.Level.ERROR, "reference counting stopped; the counts will be rebuilt when the database next opens", failure);
-                counts.distrust();
+                distrust(failure);
             }
         }
     }

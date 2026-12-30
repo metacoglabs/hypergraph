@@ -172,8 +172,17 @@ Where an image is stored is a `PageAddress` (`page/PageAddress.java`):
 The **page directory** (`page/PageDirectory.java`) maps numbers to addresses. It is the file
 `<data>/data/segments/pages.dir`: a 64-byte header (`i32 magic 0x52494450`, `i32 format 1`, `i64` next index),
 then one little-endian `i64` address per index, entry `i` at byte `64 + 8 × i`. An entry of 0 means the number has
-no image. The file is memory-mapped in 8 MiB chunks, and a new chunk is mapped when the file grows into it, so a
-lookup is a load from the OS page cache and the directory takes no Java heap. A million pages need 8 MB of it.
+no image. The whole table is read into memory when the database opens and stays there, in 256 KiB chunks outside the
+Java heap (`page/LongTable.java`), so a lookup never touches the disk. A million pages need 8 MB for the directory and
+another 8 MB for `pages.ref`. The JVM counts this memory against its limit for direct buffers, which is the maximum
+heap size unless `-XX:MaxDirectMemorySize` says otherwise.
+
+Each chunk remembers which of its 4 KiB blocks changed. `force` copies those blocks out, writes them with ordinary
+file writes and syncs the file, and does nothing if no block changed. If a write fails, for example because the disk is
+full, its blocks stay marked and the next `force` writes them again. After a failed sync every later `force` fails too,
+until the database is opened again: opening rewrites every block in use and syncs the file, because the system may have
+dropped the blocks whose sync failed. Closing doesn't write anything. A clean shutdown takes a checkpoint first, and after
+a crash the log has the addresses that were never forced.
 
 A number becomes free when a checkpoint releases its page and has applied the journal that clears its entry
 ([maintenance.md](maintenance.md#releasing-pages)). Not earlier: until then a crash could still bring back a catalog
@@ -204,8 +213,7 @@ refers to them. Recovery
 writes each logged address back into the directory before it checks or replays the page, so an entry that a crash
 lost comes back from the log. The header's next index is updated on every allocation, and recovery raises it past
 every number it restores, so a restored number is never handed out a second time. Number 0 is never used, so a
-next index of 0 (a directory whose header was forced when the file was created, before the first checkpoint forced
-it again) is read as 1.
+next index of 0 (which earlier versions could leave in a directory that lost power before its first checkpoint) is read as 1.
 The header can also be older than the entries after a power cut. Opening therefore raises the next index past the last
 entry in the file that isn't empty, so pages of a load that never committed are found and released.
 
@@ -216,7 +224,7 @@ file, so that a power loss can't drop the file itself after its contents were fo
 
 `<data>/data/segments/pages.ref` (`page/ReferenceCounts.java`) has the same layout as the directory: a 64-byte
 header (`i32 magic 0x53464552`, `i32 format 1`, `i64` state), then one little-endian `i64` per index at byte
-`64 + 8 × i`, memory-mapped in 8 MiB chunks. An entry is one of:
+`64 + 8 × i`, and is kept in memory the same way. An entry is one of:
 
 | Entry | Meaning |
 |---|---|
@@ -224,7 +232,9 @@ header (`i32 magic 0x53464552`, `i32 format 1`, `i64` state), then one little-en
 | `n > 0` | The page is in use and `n` places point at it: branch roots, branch nodes, or leaf values holding a nested tree that is stored as a page. Inline trees have no page and are never counted. |
 | `0x8000_0000_0000_0000 \| g` (negative) | The page died in generation `g`. Generations before `g` can still reach it, so it keeps its address until it is released. |
 
-The header's state is `0` when the counts can be trusted and `1` when they have to be rebuilt on the next open.
+The header's state is `0` when the counts can be trusted and `1` when they have to be rebuilt on the next open. A file
+that has just been created says `1` until the open has seen that the database has no pages yet. When counting fails, the
+state is set to `1` before anything else is published: a checkpoint doesn't write its journal until that is on disk.
 How the counts change and when pages are released is in [maintenance.md](maintenance.md#reference-counts).
 
 The file is written only at checkpoints, through `<data>/data/segments/pages.ref.journal`
@@ -311,7 +321,7 @@ Segment files are not memory-mapped. When the disk can't return a mapped page, t
 a signal instead of failing one call. In the native image that ends the server, and on a JVM it can do the same in
 compiled code. A failed file read is an `IOException`, which becomes `TransientIo` for the query that needed the page,
 and other queries carry on. The price is a system call for each page that isn't in the node cache. `pages.dir` and
-`pages.ref` are still mapped, so a disk error in one of those can still end the process.
+`pages.ref` aren't mapped either. They are read once, and if that fails the database doesn't open.
 
 If a read fails while a checkpoint is updating the reference counts, the counts are no longer trusted. No data is
 affected, but dead pages aren't released until the database is opened again and the counts are rebuilt.

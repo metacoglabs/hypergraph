@@ -17,20 +17,17 @@ final class PageDirectory implements AutoCloseable {
     private static final int NEXT_OFFSET = 8;
     static final int FREE_LIMIT = 1 << 20;
 
-    private final MappedLongs entries;
+    private final LongTable entries;
     private long next;
     private long[] free = new long[64];
     private int freeCount;
 
-    private PageDirectory(MappedLongs entries) {
+    private PageDirectory(LongTable entries) {
         this.entries = entries;
     }
 
     static PageDirectory open(Path path) {
-        MappedLongs entries = MappedLongs.open(path, MAGIC, FORMAT, "page directory");
-        if (entries.fresh()) {
-            entries.header(NEXT_OFFSET, 1L);
-        }
+        LongTable entries = LongTable.open(path, MAGIC, FORMAT, 1L, "page directory");
         PageDirectory directory = new PageDirectory(entries);
         directory.reserve(entries.lastUsed(Math.max(1L, entries.header(NEXT_OFFSET))));
         return directory;

@@ -168,7 +168,11 @@ public final class Checkpointer {
         try {
             catalog.publish(new CatalogImage(stored, List.of(), pages.segments(), lsn, feed.size()));
         } catch (RuntimeException | Error failure) {
-            pages.references().distrust();
+            try {
+                pages.references().distrust();
+            } catch (RuntimeException | Error secondary) {
+                failure.addSuppressed(secondary);
+            }
             throw failure;
         }
         unapplied = lsn;

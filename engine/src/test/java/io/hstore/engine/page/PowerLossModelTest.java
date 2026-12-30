@@ -94,7 +94,7 @@ class PowerLossModelTest {
     }
 
     @Test
-    void mappedFilesKeepWhatTheirLastForceSaw() throws Exception {
+    void pageTablesKeepWhatTheirLastForceSaw() throws Exception {
         Path file = directory.resolve("pages.dir");
         try (PowerLoss loss = PowerLoss.watch(directory)) {
             PageDirectory addresses = PageDirectory.open(file);

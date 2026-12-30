@@ -67,6 +67,7 @@ class PageStoreTest {
             }
             assertTrue(store.segments().size() > 3, "the test should span several segments");
             written.forEach((pageId, image) -> assertArrayEquals(image, bytes(store.read(pageId))));
+            store.checkpoint();
             segments = store.segments();
         }
         try (PageStore reopened = PageStore.open(directory, PAGE_SIZE, PAGES_PER_SEGMENT, OPEN_FILES, segments)) {
@@ -352,7 +353,7 @@ class PageStoreTest {
                 assertArrayEquals(written.get(earlier), bytes(store.read(earlier)));
                 assertTrue(store.openFiles() <= pool, store.openFiles() + " segment files open");
             }
-            store.sync();
+            store.checkpoint();
             segments = store.segments();
             assertTrue(segments.size() > 100, segments.size() + " segments");
             assertTrue(openDescriptors() - before <= pool + 2, (openDescriptors() - before) + " more descriptors than before");
@@ -461,6 +462,7 @@ class PageStoreTest {
                     assertEquals(expected, store.segmentBytes(), "segment " + active + " after " + stored + " bytes");
                 }
             }
+            store.checkpoint();
             segments = store.segments();
         }
         List<Long> sealed = segments.stream().limit(segments.size() - 1).map(SegmentInfo::bytes).toList();

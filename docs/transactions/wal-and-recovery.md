@@ -393,7 +393,7 @@ After each completed checkpoint, `StorageEngine.timedCheckpoint` logs `checkpoin
 
 The tests above stop the engine but keep every byte it wrote, which is what a killed process leaves behind. `PowerLossTest` models a power failure instead, where only what was forced is certain to be on disk.
 
-The engine opens every file it writes or syncs through `FileHandle.channel`, and forces its memory-mapped files (`pages.dir`, `pages.ref`) through `FileHandle.force`. Both go through a package-private `FileHandle.Channels` that defaults to `FileChannel::open`. The test helper `PowerLoss` (`engine/src/test/java/io/hstore/engine/page/PowerLoss.java`) replaces it for one directory and records, per file, every write, truncation and `force`, every force of a mapping, and every force of a directory. It can cut the power before any of these events: the call throws `PowerLoss.Cut`, and later I/O still reaches the files but is no longer recorded. `restore` then rewrites the directory as the disk could hold it after the failure:
+The engine opens every file it writes or syncs through `FileHandle.channel`, which goes through a package-private `FileHandle.Channels` that defaults to `FileChannel::open`. The test helper `PowerLoss` (`engine/src/test/java/io/hstore/engine/page/PowerLoss.java`) replaces it for one directory and records, per file, every write, truncation and `force`, and every force of a directory. It can cut the power before any of these events: the call throws `PowerLoss.Cut`, and later I/O still reaches the files but is no longer recorded. `restore` then rewrites the directory as the disk could hold it after the failure:
 
 | `Tear` | Writes made since a file's last `force` |
 |---|---|
@@ -401,7 +401,9 @@ The engine opens every file it writes or syncs through `FileHandle.channel`, and
 | `ALL` | all kept, as after a process crash |
 | `HALF_LAST` | all kept except the last one in each file, which is cut in half: a WAL record cut short, half a page |
 | `FLIP_LAST` | all kept, with one byte flipped in the middle of what the last one in each file changed, so its checksum fails |
-| `RANDOM` | per file a prefix, a random subset or all of them, with a write sometimes applied only in part; a mapped file mixes 4 KiB blocks from its last `force` and from the moment of the crash; sometimes one byte that an unsynced write changed is flipped |
+| `RANDOM` | per file a prefix, a random subset or all of them, with a write sometimes applied only in part; sometimes one byte that an unsynced write changed is flipped |
+
+`pages.dir` and `pages.ref` have no checksums, so the model treats each 4 KiB block written to them as kept or lost whole, and never flips a byte in them. A disk that tears a single 4 KiB block of these files is not covered.
 
 Only bytes a write changes can be damaged. HStore assumes that overwriting bytes with the same bytes is safe, and depends on it: a log append rewrites the end of a sector that may already hold confirmed commits, and recovery rewrites the pages and log records it relies on before syncing them.
 
@@ -422,8 +424,8 @@ The other tests in the class each pin one case: unsynced `ASYNC` commits after a
 |---|---|
 | `aDatabaseCreatedJustBeforeAPowerLossStillOpens` | `FORMAT` was written without a `force`, so it could come back empty, and the database then refused to open (`uses storage format 1`) although its log held acknowledged commits |
 | `pagesInASegmentCreatedSinceTheLastCheckpointSurvive` | the `data/segments` directory was never forced, so a new segment file, or `pages.dir` and `pages.ref` themselves, could disappear with the pages of acknowledged commits in them |
-| `aPageDirectoryWhoseFirstPageNumberWasNeverForcedStillHandsOutNumbers` | `pages.dir` forces its header with next index 0 when it is created and only sets it to 1 afterwards; losing power before the first checkpoint left next index 0, and every later checkpoint failed with `page number out of range: 0` |
+| `aPageDirectoryWhoseFirstPageNumberWasNeverForcedStillHandsOutNumbers` | `pages.dir` forced its header with next index 0 when it was created and only set it to 1 afterwards; losing power before the first checkpoint left next index 0, and every later checkpoint failed with `page number out of range: 0` |
 | `aZeroedFeedFrameBeforeASurvivingOneDoesNotRepeatEvents` | zeros where an unsynced feed frame never reached the disk read as frames of generation 0; recovery then appended the events of replayed commits a second time |
 | `aFeedFrameWhoseUnsyncedGenerationWasDamagedDoesNotHideCommittedEvents` | the feed CRC does not cover the header's generation; a damaged generation made recovery skip the events of acknowledged commits, which were then lost from the feed |
 
-The model does not cover directories created with `Files.createDirectories` (their own entries are assumed durable), deletions (a deleted file stays deleted), or the files of `SemanticPlane`. A failed sync of a memory-mapped file is reported but the model keeps its data, so losing part of `pages.dir` or `pages.ref` that way is not covered.
+The model does not cover directories created with `Files.createDirectories` (their own entries are assumed durable), deletions (a deleted file stays deleted), or the files of `SemanticPlane`.

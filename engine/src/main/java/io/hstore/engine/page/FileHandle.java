@@ -7,8 +7,6 @@ import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.SyncFailedException;
-import java.io.UncheckedIOException;
-import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
@@ -53,9 +51,6 @@ public final class FileHandle implements AutoCloseable {
     @FunctionalInterface
     interface Channels {
         FileChannel open(Path path, OpenOption... options) throws IOException;
-
-        default void forced(Path path) {
-        }
     }
 
     static volatile Channels channels = FileChannel::open;
@@ -64,7 +59,6 @@ public final class FileHandle implements AutoCloseable {
     private final ReentrantLock reopening = new ReentrantLock();
     private volatile FileChannel channel;
     private volatile boolean closed;
-    private volatile UncheckedIOException syncFailure;
 
     private FileHandle(Path path, FileChannel channel) {
         this.path = path;
@@ -278,21 +272,6 @@ public final class FileHandle implements AutoCloseable {
                 position += buffer.limit();
             }
         });
-    }
-
-    void force(MemorySegment... mappings) {
-        if (syncFailure != null) {
-            throw syncFailure;
-        }
-        try {
-            for (MemorySegment mapping : mappings) {
-                mapping.force();
-            }
-            channels.forced(path);
-        } catch (UncheckedIOException failure) {
-            syncFailure = new UncheckedIOException("cannot sync " + path, syncFailed(failure.getCause()));
-            throw syncFailure;
-        }
     }
 
     private void reopen(FileChannel failed) throws IOException {

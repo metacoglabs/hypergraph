@@ -14,15 +14,19 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -311,6 +315,123 @@ class ChannelFailureTest {
             failing.set(false);
             assertTrue(store.evacuate(1).emptied());
             pages.forEach(page -> PageHeader.verify(store.read(page), page));
+        }
+    }
+
+    @Test
+    void aDatabaseNeverMapsAFile() {
+        FileHandle.channels = (path, options) -> new ForwardingChannel(FileChannel.open(path, options)) {
+            @Override
+            public MemorySegment map(MapMode mode, long position, long size, Arena arena) throws IOException {
+                throw new IOException(path + " was mapped");
+            }
+        };
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES);
+        long edge;
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            edge = loaded(engine);
+        }
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            assertEquals(20_000, members(engine, edge));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"pages.dir", "pages.ref"})
+    void aPageTableCutShortWhileOpenDoesNotStopQueries(String name) throws IOException {
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES);
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long edge = loaded(engine);
+        engine.checkpoint();
+        try (FileChannel table = FileChannel.open(directory.resolve("data/segments").resolve(name), StandardOpenOption.WRITE)) {
+            table.truncate(0);
+        }
+        assertEquals(20_000, members(engine, edge));
+        engine.halt();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"pages.dir", "pages.ref"})
+    void aPageTableThatCannotBeReadFailsTheOpenAndLeavesTheDataAlone(String name) {
+        AtomicBoolean failing = new AtomicBoolean();
+        Set<FileChannel> open = ConcurrentHashMap.newKeySet();
+        FileHandle.channels = (path, options) -> {
+            FileChannel channel = new ForwardingChannel(FileChannel.open(path, options)) {
+                @Override
+                public int read(ByteBuffer target, long position) throws IOException {
+                    if (failing.get() && path.endsWith(name)) {
+                        throw new IOException("injected");
+                    }
+                    return super.read(target, position);
+                }
+            };
+            open.add(channel);
+            return channel;
+        };
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES);
+        long edge;
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            edge = loaded(engine);
+        }
+        failing.set(true);
+        assertThrows(HStoreException.TransientIo.class, () -> StorageEngine.open(directory, options));
+        assertEquals(0, open.stream().filter(FileChannel::isOpen).count());
+        failing.set(false);
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            assertEquals(20_000, members(engine, edge));
+            engine.verifyReferences();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"pages.dir,1", "pages.dir,2", "pages.dir,3", "pages.ref,1"})
+    void aFullDiskUnderAPageTableFailsTheCheckpointAndTheNextOneSucceeds(String name, int failure) {
+        AtomicInteger until = new AtomicInteger(-1);
+        FileHandle.channels = (path, options) -> new ForwardingChannel(FileChannel.open(path, options)) {
+            @Override
+            public int write(ByteBuffer source, long position) throws IOException {
+                if (path.endsWith(name) && until.get() > 0 && until.decrementAndGet() == 0) {
+                    ByteBuffer half = source.slice(source.position(), source.remaining() / 2);
+                    super.write(half, position);
+                    throw new IOException("injected: no space left");
+                }
+                return super.write(source, position);
+            }
+        };
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES).withHistoryLimit(1);
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long edge = loaded(engine);
+        engine.checkpoint();
+        engine.write(txn -> {
+            LongStream.range(1_000_000, 1_010_000).forEach(member -> txn.remove(edge, member));
+            return null;
+        });
+        until.set(failure);
+        boolean failed = false;
+        for (int attempt = 0; attempt < 4 && !failed; attempt++) {
+            long member = attempt;
+            engine.write(txn -> {
+                txn.insert(edge, member);
+                return null;
+            });
+            try {
+                engine.checkpoint();
+            } catch (HStoreException.TransientIo expected) {
+                failed = true;
+            }
+        }
+        assertTrue(failed, "no write of " + name + " failed");
+        long expected = members(engine, edge) + 1;
+        engine.write(txn -> {
+            txn.insert(edge, 500);
+            return null;
+        });
+        engine.checkpoint();
+        engine.verifyReferences();
+        engine.halt();
+        try (StorageEngine reopened = StorageEngine.open(directory, options)) {
+            assertEquals(expected, members(reopened, edge));
+            reopened.verifyReferences();
         }
     }
 
