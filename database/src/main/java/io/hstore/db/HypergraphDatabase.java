@@ -228,8 +228,11 @@ public final class HypergraphDatabase implements AutoCloseable {
         List<Entry<Erasure>> pending;
         try (Snapshot snapshot = durableGeneration == Long.MAX_VALUE ? engine.snapshot() : engine.snapshotAt(durableGeneration, Branch.MAIN)) {
             pending = snapshot.scan(MemorySlots.ERASURES).stream().toList();
-        } catch (HStoreException released) {
+        } catch (HStoreException.InvalidSchema released) {
             LOG.log(System.Logger.Level.DEBUG, "checkpoint generation {0} is no longer retained; erasures wait for the next checkpoint", durableGeneration);
+            return;
+        } catch (HStoreException failure) {
+            LOG.log(System.Logger.Level.WARNING, "could not read which purged payloads to erase; the next checkpoint or open tries again", failure);
             return;
         }
         if (pending.isEmpty()) {

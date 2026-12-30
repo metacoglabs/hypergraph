@@ -7,36 +7,32 @@ import io.hstore.engine.HStoreException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
 
 final class SegmentFile implements AutoCloseable {
 
-    private static final int FIRST_READ = 4096;
-    private static final long REMAP_BYTES = 4L << 20;
+    private static final int READERS = 8;
 
     private final int id;
     private final Path path;
+    private final FilePool pool;
     private final FilePool.Entry file;
-    private final ReentrantLock remapping = new ReentrantLock();
-    private volatile MemorySegment mapped = MemorySegment.NULL;
-    private Arena arena;
-    private volatile boolean sealed;
+    private final FilePool.Entry[] readers;
 
-    private SegmentFile(int id, Path path, FilePool.Entry file) {
+    private SegmentFile(int id, Path path, FilePool pool, FilePool.Entry file, FilePool.Entry[] readers) {
         this.id = id;
         this.path = path;
+        this.pool = pool;
         this.file = file;
+        this.readers = readers;
     }
 
     static SegmentFile open(int id, Path path, FilePool pool) {
-        return new SegmentFile(id, path, pool.entry(path));
+        return new SegmentFile(id, path, pool, pool.entry(path), Stream.generate(() -> pool.entry(path)).limit(READERS).toArray(FilePool.Entry[]::new));
     }
 
     static SegmentFile create(int id, Path path, FilePool pool) {
@@ -70,38 +66,13 @@ final class SegmentFile implements AutoCloseable {
         }
     }
 
-    void seal() {
-        sealed = true;
-    }
-
     MemorySegment read(long position, int maximum) {
-        while (true) {
-            MemorySegment view = covering(position + PageHeader.SIZE);
-            if (view == null) {
-                return copy(position, maximum);
-            }
-            try {
-                return read(view, position, maximum);
-            } catch (IllegalStateException closed) {
-                if (view.scope().isAlive()) {
-                    throw closed;
-                }
-            }
+        MemorySegment image = bytes(position, maximum);
+        if (image.byteSize() < PageHeader.SIZE) {
+            return image;
         }
-    }
-
-    private MemorySegment read(MemorySegment view, long position, int maximum) {
-        long length = PageHeader.SIZE + Integer.toUnsignedLong(PageHeader.payloadLengthAt(view, position));
-        if (length > maximum) {
-            return onHeap(view, position, Math.min(maximum, view.byteSize() - position));
-        }
-        if (position + length > view.byteSize()) {
-            view = covering(position + length);
-            if (view == null) {
-                return copy(position, maximum);
-            }
-        }
-        return onHeap(view, position, length);
+        long length = PageHeader.SIZE + Integer.toUnsignedLong(PageHeader.payloadLength(image));
+        return length < image.byteSize() ? image.asSlice(0, length) : image;
     }
 
     MemorySegment bytes(long position, int length) {
@@ -110,73 +81,9 @@ final class SegmentFile implements AutoCloseable {
         return MemorySegment.ofBuffer(buffer.flip()).asReadOnly();
     }
 
-    long mappedBytes() {
-        return mapped.byteSize();
-    }
-
-    private static MemorySegment onHeap(MemorySegment view, long position, long length) {
-        byte[] image = new byte[Math.toIntExact(length)];
-        MemorySegment.copy(view, ValueLayout.JAVA_BYTE, position, image, 0, image.length);
-        return MemorySegment.ofArray(image).asReadOnly();
-    }
-
-    private MemorySegment covering(long required) {
-        MemorySegment current = mapped;
-        if (required <= current.byteSize()) {
-            return current;
-        }
-        if (!sealed && required - current.byteSize() < REMAP_BYTES) {
-            return null;
-        }
-        remapping.lock();
-        try {
-            current = mapped;
-            if (required <= current.byteSize()) {
-                return current;
-            }
-            long size = Files.size(path);
-            if (size < required) {
-                return null;
-            }
-            Arena replacement = Arena.ofShared();
-            try {
-                current = file.call(channel -> channel.map(FileChannel.MapMode.READ_ONLY, 0, size, replacement));
-            } catch (IOException | RuntimeException e) {
-                replacement.close();
-                throw e;
-            }
-            mapped = current;
-            unmap();
-            arena = replacement;
-            return current;
-        } catch (IOException e) {
-            throw HStoreException.io("cannot map segment " + id, e);
-        } finally {
-            remapping.unlock();
-        }
-    }
-
-    private MemorySegment copy(long position, int maximum) {
-        ByteBuffer first = ByteBuffer.allocate(Math.min(maximum, FIRST_READ));
-        fill(first, position);
-        if (first.position() < PageHeader.SIZE) {
-            return MemorySegment.ofBuffer(first.flip()).asReadOnly();
-        }
-        int length = PageHeader.SIZE + PageHeader.payloadLength(MemorySegment.ofArray(first.array()));
-        if (length < PageHeader.SIZE || length > maximum) {
-            return MemorySegment.ofBuffer(first.flip()).asReadOnly();
-        }
-        if (length <= first.position()) {
-            return MemorySegment.ofBuffer(first.flip()).asSlice(0, length).asReadOnly();
-        }
-        ByteBuffer whole = ByteBuffer.allocate(length).put(first.flip());
-        fill(whole, position);
-        return MemorySegment.ofBuffer(whole.flip()).asReadOnly();
-    }
-
     private void fill(ByteBuffer buffer, long position) {
         try {
-            file.run(channel -> {
+            pool.reader(readers).read(channel -> {
                 while (buffer.hasRemaining()) {
                     if (channel.read(buffer, position + buffer.position()) < 0) {
                         return;
@@ -210,23 +117,12 @@ final class SegmentFile implements AutoCloseable {
         }
     }
 
-    private void unmap() {
-        if (arena != null) {
-            arena.close();
-            arena = null;
-        }
-    }
-
     @Override
     public void close() {
-        remapping.lock();
         try {
-            mapped = MemorySegment.NULL;
-            unmap();
-        } finally {
-            remapping.unlock();
-        }
-        try {
+            for (FilePool.Entry reader : readers) {
+                reader.close();
+            }
             file.close();
         } catch (IOException e) {
             throw new UncheckedIOException(e);

@@ -6,17 +6,21 @@ package io.hstore.engine.page;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -138,6 +142,29 @@ class FilePoolTest {
         assertEquals(0, closedUnderneath.get());
         assertEquals(0, overBound.get());
         assertTrue(pool.open() <= capacity);
+    }
+
+    @Test
+    void readersOfOneFileShareAChannelOnceThePoolIsFull() throws Exception {
+        FilePool pool = new FilePool(2);
+        Path path = Files.write(directory.resolve("shared"), new byte[]{1});
+        FilePool.Entry[] readers = {pool.entry(path), pool.entry(path), pool.entry(path)};
+        for (int i = 0; i < readers.length; i++) {
+            Thread.ofPlatform().start(() -> {
+                try {
+                    pool.reader(readers).read(channel -> channel.read(ByteBuffer.allocate(1), 0));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }).join();
+        }
+        assertEquals(2, pool.open());
+        assertEquals(2, Arrays.stream(readers).filter(FilePool.Entry::isOpen).count());
+        for (int i = 0; i < readers.length; i++) {
+            FutureTask<Boolean> chosen = new FutureTask<>(() -> pool.reader(readers).isOpen());
+            Thread.ofPlatform().start(chosen);
+            assertTrue(chosen.get());
+        }
     }
 
     @Test

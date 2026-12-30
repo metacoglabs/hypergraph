@@ -3,6 +3,7 @@
 
 package io.hstore.engine.maintenance;
 
+import io.hstore.engine.HStoreException;
 import io.hstore.engine.catalog.Branch;
 import io.hstore.engine.catalog.CatalogImage;
 import io.hstore.engine.catalog.CatalogStore;
@@ -121,7 +122,7 @@ public final class Recovery {
             MemorySegment page = pages.read(pageId);
             PageHeader.verify(page, pageId);
             return page.byteSize() >= length && Checksums.crc32c(page, 0, length) == checksum;
-        } catch (RuntimeException _) {
+        } catch (HStoreException.CorruptPage _) {
             return false;
         }
     }

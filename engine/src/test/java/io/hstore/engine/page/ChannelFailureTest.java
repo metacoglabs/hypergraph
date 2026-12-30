@@ -6,10 +6,15 @@ package io.hstore.engine.page;
 import io.hstore.engine.EngineOptions;
 import io.hstore.engine.HStoreException;
 import io.hstore.engine.StorageEngine;
+import io.hstore.engine.topology.EdgeKind;
+import io.hstore.engine.topology.Incidence;
+import io.hstore.engine.txn.WalMode;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
@@ -21,6 +26,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -29,6 +36,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -168,6 +176,115 @@ class ChannelFailureTest {
         return pages;
     }
 
+    private static AtomicBoolean failingSegmentReads() {
+        AtomicBoolean failing = new AtomicBoolean();
+        FileHandle.channels = (path, options) -> new ForwardingChannel(FileChannel.open(path, options)) {
+            @Override
+            public int read(ByteBuffer target, long position) throws IOException {
+                if (failing.get() && path.toString().endsWith(".seg")) {
+                    throw new IOException("injected");
+                }
+                return super.read(target, position);
+            }
+        };
+        return failing;
+    }
+
+    private static EngineOptions loading(WalMode mode) {
+        return EngineOptions.defaults().withPageSize(1024).withPagesPerSegment(256).withWalMode(mode).withNodeCacheBytes(1)
+                .withCheckpointWalBytes(Long.MAX_VALUE).withMaintenanceInterval(Duration.ofHours(1));
+    }
+
+    private static long loaded(StorageEngine engine) {
+        return engine.write(txn -> {
+            long edge = txn.createEdge(1, EdgeKind.SET);
+            txn.load(edge, LongStream.range(1_000_000, 1_020_000).mapToObj(Incidence::of).toList());
+            return edge;
+        });
+    }
+
+    private static long members(StorageEngine engine, long edge) {
+        return engine.read(snapshot -> snapshot.requireEdge(edge).memberIds().count());
+    }
+
+    @Test
+    void anOpenThatFailsClosesEveryFileItOpened() {
+        AtomicBoolean failing = new AtomicBoolean();
+        Set<FileChannel> open = ConcurrentHashMap.newKeySet();
+        FileHandle.channels = (path, options) -> {
+            FileChannel channel = new ForwardingChannel(FileChannel.open(path, options)) {
+                @Override
+                public int read(ByteBuffer target, long position) throws IOException {
+                    if (failing.get() && path.toString().endsWith(".seg")) {
+                        throw new IOException("injected");
+                    }
+                    return super.read(target, position);
+                }
+            };
+            open.add(channel);
+            return channel;
+        };
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES);
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long edge = loaded(engine);
+        engine.halt();
+        failing.set(true);
+        assertThrows(HStoreException.TransientIo.class, () -> StorageEngine.open(directory, options));
+        assertEquals(0, open.stream().filter(FileChannel::isOpen).count());
+        failing.set(false);
+        try (StorageEngine recovered = StorageEngine.open(directory, options)) {
+            assertEquals(20_000, members(recovered, edge));
+        }
+    }
+
+    @Test
+    void aReadErrorFailsTheReadAndTheEngineCarriesOn() {
+        AtomicBoolean failing = failingSegmentReads();
+        EngineOptions options = loading(WalMode.PAGE_REFERENCES);
+        long edge;
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            edge = loaded(engine);
+        }
+        try (StorageEngine engine = StorageEngine.open(directory, options)) {
+            failing.set(true);
+            assertThrows(HStoreException.TransientIo.class, () -> members(engine, edge));
+            assertThrows(HStoreException.TransientIo.class, () -> engine.write(txn -> {
+                txn.insert(edge, 5);
+                return null;
+            }));
+            failing.set(false);
+            assertEquals(20_000, members(engine, edge));
+            engine.write(txn -> {
+                txn.insert(edge, 5);
+                return null;
+            });
+            engine.checkpoint();
+            engine.verifyReferences();
+            assertEquals(20_001, members(engine, edge));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(WalMode.class)
+    void aReadErrorDuringRecoveryNeverDropsAConfirmedCommit(WalMode mode) {
+        AtomicBoolean failing = failingSegmentReads();
+        EngineOptions options = loading(mode);
+        StorageEngine engine = StorageEngine.open(directory, options);
+        long edge = loaded(engine);
+        engine.halt();
+        failing.set(true);
+        assertThrows(HStoreException.TransientIo.class, () -> {
+            try (StorageEngine unreadable = StorageEngine.open(directory, options)) {
+                members(unreadable, edge);
+            }
+        });
+        failing.set(false);
+        try (StorageEngine recovered = StorageEngine.open(directory, options)) {
+            assertEquals(0, recovered.recovery().discardedCommits());
+            assertEquals(20_000, members(recovered, edge));
+        }
+    }
+
     @Test
     void aReadErrorWhileEvacuatingKeepsTheSegmentAndMovesEachReadablePageOnce() throws IOException {
         AtomicBoolean failing = new AtomicBoolean();
@@ -194,6 +311,23 @@ class ChannelFailureTest {
             failing.set(false);
             assertTrue(store.evacuate(1).emptied());
             pages.forEach(page -> PageHeader.verify(store.read(page), page));
+        }
+    }
+
+    @Test
+    void readsMakeRoomForEachOtherAfterAFailedSync() throws IOException {
+        onSync(path -> {
+            if (path.endsWith("bad")) {
+                throw new IOException("injected");
+            }
+        });
+        FilePool pool = new FilePool(2);
+        write(pool.entry(directory.resolve("bad")));
+        assertThrows(HStoreException.class, pool::sync);
+        for (int i = 0; i < 6; i++) {
+            Path path = Files.write(directory.resolve("clean" + i), new byte[]{1});
+            pool.entry(path).run(channel -> channel.read(ByteBuffer.allocate(1), 0));
+            pool.entry(path).read(channel -> channel.read(ByteBuffer.allocate(1), 0));
         }
     }
 

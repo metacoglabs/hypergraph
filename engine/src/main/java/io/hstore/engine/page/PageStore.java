@@ -126,11 +126,6 @@ public final class PageStore implements AutoCloseable {
                     nextUnit = Math.toIntExact(info.units());
                     activeUnits = unitsForNextSegment(info.id());
                 });
-        files.forEach((id, file) -> {
-            if (id != activeSegment) {
-                file.seal();
-            }
-        });
     }
 
     private void replay(ReferenceJournal.Contents journal) {
@@ -326,10 +321,6 @@ public final class PageStore implements AutoCloseable {
     private void rollSegment() {
         if (activeSegment != 0) {
             segments.computeIfPresent(activeSegment, (_, info) -> info.withState(SegmentState.SEALED, 0));
-            SegmentFile previous = files.get(activeSegment);
-            if (previous != null) {
-                previous.seal();
-            }
         }
         int id = Math.max(lastSegment, segments.isEmpty() ? 0 : segments.lastKey()) + 1;
         lastSegment = id;
@@ -396,11 +387,6 @@ public final class PageStore implements AutoCloseable {
 
     public void onSyncFailure(Consumer<Throwable> listener) {
         pool.onSyncFailure(listener);
-    }
-
-    long mappedBytes(int segment) {
-        SegmentFile file = files.get(segment);
-        return file == null ? 0 : file.mappedBytes();
     }
 
     public MemorySegment read(long pageId) {
@@ -601,10 +587,6 @@ public final class PageStore implements AutoCloseable {
         try {
             if (activeSegment == segment && segment != 0) {
                 segments.computeIfPresent(activeSegment, (_, info) -> info.withState(SegmentState.SEALED, 0));
-                SegmentFile file = files.get(activeSegment);
-                if (file != null) {
-                    file.seal();
-                }
                 activeSegment = 0;
             }
         } finally {
